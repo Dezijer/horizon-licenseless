@@ -17,6 +17,7 @@ runs on GitHub's own runners even when every self-hosted one is gone.
 import argparse
 import datetime as dt
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -131,7 +132,7 @@ def open_issue(repo):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--repo", default="horizon-rust/horizon")
+    parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY") or "horizon-rust/horizon")
     parser.add_argument("--hours", type=float, default=2.0, help="how long a job may wait before it counts")
     parser.add_argument("--dry-run", action="store_true", help="print what it would do, change nothing")
     args = parser.parse_args()
