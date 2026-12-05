@@ -136,6 +136,12 @@ def main():
     parser.add_argument("--hours", type=float, default=2.0, help="how long a job may wait before it counts")
     parser.add_argument("--dry-run", action="store_true", help="print what it would do, change nothing")
     args = parser.parse_args()
+    issues_enabled = gh("api", f"repos/{args.repo}", "--jq", ".has_issues").strip()
+    if issues_enabled == "false":
+        print(f"{args.repo} has Issues disabled; runner watch skipped (no issue can be posted).")
+        return 0
+    if issues_enabled != "true":
+        raise RuntimeError(f"Could not determine whether Issues are enabled in {args.repo}.")
     now = dt.datetime.now(dt.timezone.utc)
     since = (now - dt.timedelta(days=2)).strftime("%Y-%m-%d")
     waiting = waiting_jobs(all_jobs(args.repo, since), now, args.hours)
