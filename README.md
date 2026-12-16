@@ -5,14 +5,29 @@
   </picture>
 </p>
 
+## Horizon Licenseless
+
+This is an independent fork of [Horizon](https://github.com/horizon-rust/horizon). The two branches serve different purposes:
+
+| Branch | Use it for |
+| --- | --- |
+| [`main`](https://github.com/Dezijer/horizon-licenseless/tree/main) | The upstream Horizon launcher with this fork's maintenance fixes. |
+| [`download-without-sign-in`](https://github.com/Dezijer/horizon-licenseless/tree/download-without-sign-in) | Building the variant for local single-player without signing in to a Microsoft account. |
+
+**Start here:** [Build and launch / Инструкция по сборке и запуску](docs/fork/GETTING-STARTED.md) · [Fork releases](https://github.com/Dezijer/horizon-licenseless/releases)
+
+GitHub's **Download ZIP** contains source code, not an installer. The upstream Horizon download below is not a build of the offline branch. This repository does not bundle Minecraft game files or grant access to authenticated servers.
+
+---
+
 <p align="center">
   <b>Minecraft 26.3, rewritten from scratch in Rust.</b><br>
   Play on existing worlds and servers.
 </p>
 
 <p align="center">
-  <a href="https://playhorizon.dev/download"><img src="docs/media/readme/download-button.png" alt="Download the Horizon launcher for Windows, macOS and Linux" width="400"></a><br>
-  <sub>You need your own copy of Minecraft: Java Edition.</sub>
+  <a href="https://playhorizon.dev/download"><img src="docs/media/readme/download-button.png" alt="Download the original upstream Horizon launcher for Windows, macOS and Linux" width="400"></a><br>
+  <sub>You need your own copy of Minecraft: Java Edition. Download Horizon only from playhorizon.dev or this repository's <a href="https://github.com/horizon-rust/horizon/releases">Releases</a>. Other sources are not Horizon. See <a href="docs/security.md#official-download-sources">official download sources</a>.</sub>
 </p>
 
 <p align="center">
@@ -67,13 +82,14 @@
 </p>
 
 <p align="center">
-  <a href="https://blacksmith.sh"><img src="docs/media/readme/blacksmith.png" alt="CI powered by Blacksmith" width="280"></a>
+  <sub>Sponsored by</sub><br><br>
+  <a href="https://blacksmith.sh"><img src="docs/media/readme/blacksmith.png" alt="CI powered by Blacksmith" width="280" align="middle"></a>
   &nbsp;&nbsp;&nbsp;&nbsp;
   <a href="https://coderabbit.link/horizon">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="docs/media/readme/coderabbit-dark.png">
       <source media="(prefers-color-scheme: light)" srcset="docs/media/readme/coderabbit-light.png">
-      <img src="docs/media/readme/coderabbit-light.png" alt="Code reviews by CodeRabbit" width="220">
+      <img src="docs/media/readme/coderabbit-light.png" alt="Code reviews by CodeRabbit" width="260" align="middle">
     </picture>
   </a>
 </p>

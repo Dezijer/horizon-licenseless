@@ -30,6 +30,7 @@ pub mod instances_mrpack;
 pub mod java;
 pub mod java_launch;
 pub mod launch;
+pub mod launcher_log;
 pub mod loaders;
 #[cfg(target_os = "macos")]
 mod mac_update;
@@ -45,6 +46,7 @@ pub mod nightly;
 pub mod other_launchers;
 pub mod packs;
 pub mod pictures;
+pub(crate) mod private_build_dir;
 pub mod private_window;
 pub mod process;
 pub mod proxy;
@@ -65,6 +67,7 @@ pub mod themes;
 pub mod uninstall_aside;
 pub mod update_handoff;
 pub mod update_recovery;
+pub mod version_groups;
 pub mod wardrobe;
 #[cfg(windows)]
 mod windows_runtime;

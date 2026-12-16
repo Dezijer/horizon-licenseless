@@ -72,6 +72,9 @@ impl BlockLandingWorld for NonLivingLanding<'_, '_> {
             .next_int_bound(bound)
             .map_err(|e| e.to_string())
     }
+    // Spawn protection holds back only a player (`ServerLevel.mayInteract`
+    // restricts players; `block_landing` asks this only for the player
+    // kind, and this adapter lands only `Other`): never held back.
     fn under_spawn_protection(&mut self, _: BlockPos) -> Result<bool, String> {
         Ok(false)
     }
@@ -217,10 +220,12 @@ impl Game<'_> {
                     position: Some([block.position.x, block.position.y, block.position.z]),
                     ..Default::default()
                 };
+                let bounds = block.bounds();
                 falling_block::hurt_mobs_with_kind(
                     crate::game::entity::damage_level_of!(self, &attack),
                     &mut self.mobs,
                     block.position,
+                    bounds,
                     impact.amount,
                     mob_kind,
                 );
@@ -235,9 +240,8 @@ impl Game<'_> {
                 } else {
                     "minecraft:falling_block"
                 };
-                self.falling_hurt_player(block.id, block.position, impact.amount, kind);
+                self.falling_hurt_player(block.id, block.position, bounds, impact.amount, kind);
                 if let Some(host) = self.lan.as_ref() {
-                    let bounds = falling_block::bounds(block.position);
                     let conns = host
                         .hub
                         .guests
@@ -254,7 +258,13 @@ impl Game<'_> {
                         .collect::<Vec<_>>();
                     for conn in conns {
                         self.guest_hit_by(conn, |g| {
-                            g.falling_hurt_player(block.id, block.position, impact.amount, kind)
+                            g.falling_hurt_player(
+                                block.id,
+                                block.position,
+                                bounds,
+                                impact.amount,
+                                kind,
+                            )
                         });
                     }
                 }
@@ -330,6 +340,23 @@ impl Game<'_> {
             return;
         }
         let stuck_in_water = self.concrete_stuck_in_water(block.state, pos);
+        // `block_changed_by`: the landing is the falling block's change, its UUID the one it was
+        // loaded with or the one the server gives its id.
+        let _landing_cause = horizon_world::level::change_cause::active().then(|| {
+            let words = match &block.saved {
+                Some(saved) => saved.0,
+                None => self.uuid_for(block.id),
+            };
+            let uuid = words
+                .iter()
+                .fold(0u128, |uuid, w| (uuid << 32) | u128::from(*w as u32));
+            horizon_world::level::change_cause::enter(
+                horizon_world::level::change_cause::ChangeCause::Entity {
+                    kind: "minecraft:falling_block".to_owned(),
+                    uuid,
+                },
+            )
+        });
         let landing = self.with_level(|b, level, ticks| {
             b.falling_block_landed(
                 level,
@@ -401,13 +428,22 @@ impl Game<'_> {
             self.drop_falling_block(block.state, block.position);
         }
     }
-    fn falling_hurt_player(&mut self, entity: u32, position: Vec3, amount: f32, kind: &str) {
+    fn falling_hurt_player(
+        &mut self,
+        entity: u32,
+        position: Vec3,
+        bounds: Aabb,
+        amount: f32,
+        kind: &str,
+    ) {
         if self.creative || self.spectator() {
             return;
         }
-        if self.player.as_ref().is_none_or(|p| {
-            p.health.dead_or_dying() || !falling_block::bounds(position).intersects(p.bounds())
-        }) {
+        if self
+            .player
+            .as_ref()
+            .is_none_or(|p| p.health.dead_or_dying() || !bounds.intersects(p.bounds()))
+        {
             return;
         }
         let Some(id) = self.health_resources.damage.id(kind) else {
@@ -516,6 +552,7 @@ mod tests {
                     stuck: Vec3::ZERO,
                     damage,
                     saved: Some(Box::new(([0, 0, 0, 1], tag))),
+                    size_answer: None,
                 }
             };
             let heard = |game: &mut Game<'_>, f: FallingBlock| {
@@ -589,6 +626,7 @@ mod tests {
                 stuck: Vec3::ZERO,
                 damage: Default::default(),
                 saved: None,
+                size_answer: None,
             });
             let mut ticks = 0;
             while !game.falling.is_empty() {
@@ -658,6 +696,7 @@ mod tests {
                     stuck: Vec3::ZERO,
                     damage: Default::default(),
                     saved: None,
+                    size_answer: None,
                 });
                 game.tick_one_falling(0, &[]).unwrap();
                 assert!(
@@ -780,7 +819,13 @@ mod tests {
         *log.lock().unwrap() = Log::default();
     }
     fn hit(game: &mut Game<'_>) {
-        game.falling_hurt_player(241, Vec3::ZERO, 8.0, ANVIL);
+        game.falling_hurt_player(
+            241,
+            Vec3::ZERO,
+            horizon_client::falling_block::bounds(Vec3::ZERO),
+            8.0,
+            ANVIL,
+        );
     }
     fn health(game: &Game<'_>) -> f32 {
         game.player.as_ref().unwrap().health.health()

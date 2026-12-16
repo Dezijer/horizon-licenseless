@@ -227,6 +227,42 @@ impl HttpQueue {
     }
 }
 
+/// The HTTP queue as every game of a server holds it: a region game shares the server game's
+/// (`share_world_from`), so requests started on a worker region are drained and delivered by the
+/// server's tick start.
+#[derive(Clone, Default)]
+pub(super) struct SharedHttpQueue(Arc<Mutex<HttpQueue>>);
+
+impl SharedHttpQueue {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HttpQueue> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(super) fn clear(&self) {
+        self.lock().clear();
+    }
+
+    pub(super) fn start(
+        &self,
+        owner: &'static str,
+        url: &str,
+        token: u64,
+        rule: Option<&ModHttpRule>,
+    ) -> Result<HttpTicket, HttpRefusal> {
+        self.lock().start(owner, url, token, rule)
+    }
+
+    pub(super) fn take_arrived(&self) {
+        self.lock().take_arrived();
+    }
+
+    pub(super) fn pop_ready(&self) -> Option<Done> {
+        self.lock().pop_ready()
+    }
+}
+
 /// One GET for `owner` to `allowed`. Its host is resolved once, every address checked against the admin's table,
 /// and only those addresses dialled, under the URL's own host name for HTTP and TLS. The answer comes by `deadline`,
 /// whatever the network does: the lookup and the exchange each run where the wait for them can stop.
@@ -470,6 +506,28 @@ mod tests {
         panic!("no answer in 10 s");
     }
 
+    /// Waits for one owner's answer without assuming which request's network reply wins the race.
+    fn wait_for_owner(queue: &mut HttpQueue, owner: &'static str) -> Done {
+        let mut later = VecDeque::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let done = match queue
+                .receive
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            {
+                Ok(done) => done,
+                Err(RecvTimeoutError::Timeout) => panic!("no {owner} answer in 10 s"),
+                Err(RecvTimeoutError::Disconnected) => panic!("HTTP answer channel closed"),
+            };
+            if done.owner == owner {
+                queue.ready.push_back(done);
+                queue.ready.extend(later);
+                return queue.pop_ready().unwrap();
+            }
+            later.push_back(done);
+        }
+    }
+
     /// `fetch` of a URL to a literal local address, which the table lists.
     fn fetch_now(url: &str, max_body: u64, timeout: Duration) -> HttpOutcome {
         let authority = url.split("://").nth(1).unwrap().split('/').next().unwrap();
@@ -658,6 +716,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "daily"]
     fn the_time_limit_covers_a_slow_resolver() {
         fn slow(_: &str, _: u16) -> std::io::Result<Vec<SocketAddr>> {
             std::thread::sleep(Duration::from_millis(2500));
@@ -770,6 +829,7 @@ mod tests {
     /// The time limit covers the TLS handshake too: a peer that starts a handshake record and then sends one byte at
     /// a time, each within a read's own limit, still fails the request at the deadline.
     #[test]
+    #[ignore = "daily"]
     fn the_time_limit_covers_a_tls_handshake_that_trickles() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let host = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
@@ -800,6 +860,7 @@ mod tests {
     /// A refusal's log line names the mod, the host, the port and the reason, never the URL's path, query or
     /// fragment, which may carry a token. Its own process: it installs the process's logger.
     #[test]
+    #[ignore = "daily"]
     fn a_refusal_logs_no_path_query_or_fragment() {
         crate::game::in_own_process(
             "game::native_http::tests::a_refusal_logs_no_path_query_or_fragment",
@@ -933,7 +994,9 @@ mod tests {
         );
         // Another mod's count is its own.
         assert!(queue.start("other", &url, 0, Some(&rule)).is_ok());
-        let _ = wait(&mut queue);
+        // The other mod's delayed reply may arrive first. Consume a busy answer specifically so this checks that
+        // the per-mod waiting count is released for the mod whose answer was handed over.
+        let _ = wait_for_owner(&mut queue, "busy");
         assert!(queue.start("busy", &url, 0, Some(&rule)).is_ok());
     }
 
@@ -1039,5 +1102,36 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
         queue.take_arrived();
         assert!(queue.pop_ready().is_none());
+    }
+
+    /// A request started on a worker region's cloned `SharedHttpQueue` arrives in and is drained by
+    /// the server's global `SharedHttpQueue`.
+    #[test]
+    fn worker_http_request_is_drained_by_shared_global_queue() {
+        let (host, server) = serve(vec![(reply("200 OK", "", b"from-worker"), Duration::ZERO)]);
+        let rule = rule(&[&host]);
+        let global = SharedHttpQueue(Arc::new(Mutex::new(queue_with(4, system_resolve))));
+        let worker = global.clone();
+        let ticket = worker
+            .start("worker_mod", &format!("http://{host}/"), 99, Some(&rule))
+            .unwrap();
+        let mut got = None;
+        for _ in 0..500 {
+            global.take_arrived();
+            if let Some(done) = global.pop_ready() {
+                got = Some(done);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        server.join().unwrap();
+        let done = got.expect("global queue must drain worker-initiated HTTP response");
+        assert_eq!(done.owner, "worker_mod");
+        assert_eq!(done.ticket, ticket);
+        assert_eq!(done.token, 99);
+        assert!(matches!(
+            done.outcome,
+            HttpOutcome::Response { status: 200, body, .. } if body == b"from-worker"
+        ));
     }
 }

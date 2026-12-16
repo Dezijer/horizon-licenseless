@@ -5,9 +5,11 @@ use std::{borrow::Cow, cell::RefCell, io};
 use xxhash_rust::xxh3::xxh3_64;
 use zrip::{CompressContext, DecompressContext};
 
+mod delta;
 mod native;
 mod tables;
 
+pub use delta::{DeltaCodec, DurableLoad, PreparedSave, SavePlan, SaveRecord};
 pub use native::ChunkCodec;
 
 const NATIVE_NONE: u8 = 0x40;
@@ -18,6 +20,14 @@ const NBT_LZ4: u8 = 0x22;
 const NBT_NONE: u8 = 0x23;
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 const DEFAULT_ZSTD_LEVEL: i32 = 1;
+
+/// Whether a record uses the native chunk frame rather than the NBT frame.
+pub fn is_native_record(record: &[u8]) -> bool {
+    matches!(
+        record.first(),
+        Some(&NATIVE_NONE | &NATIVE_LZ4 | &NATIVE_ZSTD)
+    )
+}
 
 thread_local! {
     static ZSTD_ENCODER: RefCell<CompressContext> = RefCell::new(
@@ -154,12 +164,22 @@ pub fn encode_tag(tag: &NamedTag, codec: Codec) -> io::Result<Vec<u8>> {
     codec.frame(format, &bytes)
 }
 
-/// The NBT for `Backend::read_tag`. Native records return only their rest NBT;
-/// other records return the entire tag. No registry is needed for this read.
+/// Read a full record's tag without a delta. See [`read_tag_with_delta`].
 pub fn read_tag(record: &[u8]) -> io::Result<NamedTag> {
-    match record.first() {
-        Some(&NATIVE_NONE | &NATIVE_LZ4 | &NATIVE_ZSTD) => native::rest(&native_payload(record)?),
-        _ => read_nbt_record(record),
+    read_tag_with_delta(record, None)
+}
+
+/// The NBT for `Backend::read_tag`. Native pairs return the matching delta's rest NBT
+/// or the base's rest if the delta is absent or stale. A vanilla NBT base returns its
+/// entire tag and has no matching delta. No registry is needed.
+pub fn read_tag_with_delta(base: &[u8], delta: Option<&[u8]>) -> io::Result<NamedTag> {
+    match base.first() {
+        Some(&NATIVE_NONE | &NATIVE_LZ4 | &NATIVE_ZSTD) => {
+            let base = native_payload(base)?;
+            let delta = delta.map(native_payload).transpose()?;
+            native::rest(&base, delta.as_deref())
+        }
+        _ => read_nbt_record(base),
     }
 }
 

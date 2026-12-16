@@ -81,6 +81,7 @@ mod tests {
             fire_ticks: 0,
             id: 8,
             stack: horizon_client::items::ItemStack {
+                stack_id: horizon_core::provenance::StackId::NONE,
                 item: "minecraft:stone".into(),
                 count: 1,
                 damage: 0,
@@ -106,6 +107,7 @@ mod tests {
             random: horizon_core::random::EntityRandom::own(
                 horizon_core::random::LegacyRandom::new(0),
             ),
+            size_answer: None,
         };
         let step = item.tick_move(
             &game.world,

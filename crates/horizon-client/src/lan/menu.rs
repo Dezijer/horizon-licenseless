@@ -88,15 +88,19 @@ pub struct Menu {
     /// Whether a part on this mod menu type answers `menu_still_valid`,
     /// resolved when it opened; vanilla menu types never ask one.
     pub asks_still_valid: bool,
+    pub block_entity_generation: Option<u64>,
 }
 
 /// What a mod menu type's crafting grid makes (`ResultContainer`), and the
 /// grid it was made from, so the game makes it again only when the grid
-/// changed.
+/// changed. `recipe` is that result's `recipeUsed`: a rebuilt menu over the
+/// unchanged grid recomputes with no hint, so it is restored with the result
+/// it shows (a recipe-book placement's, where another recipe matches too).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ModCraft {
     pub grid: Vec<Option<ItemStack>>,
     pub result: Option<ItemStack>,
+    pub recipe: Option<String>,
 }
 
 /// Dispatch a mod menu type's `stillValid` answer for a player's block
@@ -113,43 +117,31 @@ pub fn native_menu_still_valid(
     crate::native_client_hooks::menu_still_valid(context, player, menu, pos, eye, valid);
 }
 
-/// Whether a menu of this type asks its parts `menu_still_valid`: only a mod
-/// menu type, and only when a part on it answers. Resolved once, when it opens.
+/// Dispatch a mod menu type's `stillValid` answer for a player's blockless
+/// menu (`Slots::Native`): `pos` is `None` (or the optional position passed when
+/// opened) and `valid` starts `true`; the scoped part may set it to `false`.
+#[inline(always)]
+pub fn native_blockless_menu_still_valid(
+    context: &LoopContext,
+    player: u128,
+    menu: &str,
+    pos: Option<[i32; 3]>,
+    eye: [f64; 3],
+    valid: &mut bool,
+) {
+    crate::native_client_hooks::blockless_menu_still_valid(context, player, menu, pos, eye, valid);
+}
+
+/// Whether a menu of this type asks its parts `menu_still_valid` or
+/// `blockless_menu_still_valid`: only a mod menu type, and only when a part on
+/// it answers. Resolved once, when it opens.
 pub fn asks_still_valid(mod_type: Option<&crate::containers::ModMenuType>, menu: &str) -> bool {
-    mod_type.is_some() && crate::native_client_hooks::menu_still_valid_listens(menu)
+    mod_type.is_some()
+        && (crate::native_client_hooks::menu_still_valid_listens(menu)
+            || crate::native_client_hooks::blockless_menu_still_valid_listens(menu))
 }
 
 impl Menu {
-    /// `AbstractContainerMenu.stillValid` of this menu for the guest: its
-    /// slots' own answer (`Slots::still_valid`), which the parts on its mod
-    /// menu type may change (`menu_still_valid`). Vanilla menu types, menus
-    /// with no block behind them (a chest vehicle, a native mod's menu) and
-    /// menus whose type no part answers are not asked, nor is one whose block
-    /// entities are gone: it closes.
-    pub fn still_valid(&self, context: &LoopContext, world: &World, guest: &Guest) -> bool {
-        let block = match self.slots {
-            Slots::Block(k) | Slots::Double(k, _) => Some(k),
-            Slots::Ender => self.pos,
-            Slots::Native => None,
-        };
-        let Some(k) = block.filter(|k| self.asks_still_valid && k.1 != VEHICLE_KEY_Y) else {
-            return self.slots.still_valid(world, guest, self.pos);
-        };
-        if !self.slots.valid(world) {
-            return false;
-        }
-        let mut valid = self.slots.in_reach(guest, self.pos);
-        native_menu_still_valid(
-            context,
-            guest.uuid,
-            &self.registry_id,
-            [k.0, k.1, k.2],
-            guest.eye(),
-            &mut valid,
-        );
-        valid
-    }
-
     /// A mod menu type's linked slots and the containers behind them.
     fn linked(&self) -> Option<(std::ops::Range<usize>, &[(i32, i32, i32)])> {
         let l = self.mod_type?.links?;
@@ -168,7 +160,7 @@ impl Menu {
     }
 
     /// The container slot of a mod menu type's crafting result, and what it shows.
-    fn craft_result(&self) -> Option<(usize, Option<ItemStack>)> {
+    pub(super) fn craft_result(&self) -> Option<(usize, Option<ItemStack>)> {
         let c = self.mod_type?.crafting?;
         Some((c.result, self.craft.as_ref().and_then(|c| c.result.clone())))
     }
@@ -298,6 +290,37 @@ impl Slots {
         }
     }
 
+    /// Persistent backing for provenance, excluding the preview crafting result.
+    pub fn provenance_backing(
+        self,
+        world: &World,
+        guest: &Guest,
+        slot: usize,
+    ) -> Option<SlotBacking> {
+        if guest
+            .menu
+            .as_ref()
+            .and_then(Menu::craft_result)
+            .is_some_and(|(result, _)| result == slot)
+        {
+            return None;
+        }
+        if let Some((range, links)) = self.links_of(guest)
+            && range.contains(&slot)
+        {
+            let mut within = slot - range.start;
+            for &pos in links {
+                let len = shown(world, pos).map_or(0, <[_]>::len);
+                if within < len {
+                    return Some(SlotBacking::Block(pos, within));
+                }
+                within -= len;
+            }
+            return None;
+        }
+        self.backing(world, slot)
+    }
+
     /// The guest's open mod menu's linked slots and their containers, when
     /// these are its slots.
     fn links_of(self, guest: &Guest) -> Option<(std::ops::Range<usize>, &[(i32, i32, i32)])> {
@@ -330,12 +353,6 @@ impl Slots {
                     .sum(),
             ),
         }
-    }
-    /// `Container.stillValid` for the guest: the block entities are there
-    /// and the guest is within reach of each (`stillValidBlockEntity`). The
-    /// ender chest's block is `at` (`PlayerEnderChestContainer.activeChest`).
-    pub fn still_valid(self, world: &World, guest: &Guest, at: Option<(i32, i32, i32)>) -> bool {
-        self.valid(world) && self.in_reach(guest, at)
     }
     /// The reach half of `still_valid`: the guest is within its block
     /// interaction range plus 4 of each block behind the slots.
@@ -1425,6 +1442,7 @@ fn add_to_inventory(
         &mut inventory,
         view.guest.selected,
         view.guest.creative(),
+        None,
         rules.items(),
         &mut stack,
     );
@@ -1529,7 +1547,7 @@ fn quick_craft(
                 slots.push(i);
             }
         }
-        _ => {
+        2 => {
             let Some((kind, slots)) = drag.take() else {
                 return;
             };
@@ -1582,6 +1600,8 @@ fn quick_craft(
             carried.count = remaining.max(0) as u32;
             view.guest.carried = (carried.count > 0).then_some(carried);
         }
+        // `getQuickcraftHeader` 3 is no stage: `resetQuickCraft`, and no stack moves.
+        _ => *drag = None,
     }
 }
 
@@ -2024,6 +2044,7 @@ pub(crate) mod tests {
             slots: 5,
             data_slots: 0,
             results: vec![],
+            inputs: vec![],
             links: None,
             crafting: Some(ModCrafting {
                 grid: 1,
@@ -2050,6 +2071,7 @@ pub(crate) mod tests {
             craft: None,
             links: Vec::new(),
             asks_still_valid: false,
+            block_entity_generation: None,
         });
         // Nothing made yet: nothing shown.
         assert_eq!(slots.get(&world, &g, 0), None);
@@ -2057,6 +2079,7 @@ pub(crate) mod tests {
             m.craft = Some(ModCraft {
                 grid: Vec::new(),
                 result: planks.clone(),
+                recipe: None,
             });
         }
         assert_eq!(slots.get(&world, &g, 0), planks);
@@ -2153,6 +2176,7 @@ pub(crate) mod tests {
             slots: 6,
             data_slots: 0,
             results: vec![],
+            inputs: vec![],
             crafting: None,
             links: Some(ModLinks { from: 2, count: 4 }),
         }));
@@ -2174,6 +2198,7 @@ pub(crate) mod tests {
             craft: None,
             links: Vec::new(),
             asks_still_valid: false,
+            block_entity_generation: None,
         });
         // Nothing linked yet: the linked slots are empty and all left out.
         let read = slots.read(&world, &g).unwrap();
@@ -2337,6 +2362,32 @@ pub(crate) mod tests {
         );
         assert!(view.guest.carried.is_none());
         assert_eq!(crate::menu::quick_craft_count(0, 8, 2, 8, 3, 64), 3);
+    }
+
+    #[test]
+    fn quick_craft_header_that_is_no_stage_drops_the_drag() {
+        let Some(rules) = rules() else { return };
+        let mut guest = guest();
+        let mut chest = vec![None; 2];
+        let mut view = View {
+            guest: &mut guest,
+            container: Some(&mut chest),
+            shulker: false,
+            container_limits: Vec::new(),
+            hidden: &[],
+            sounds: Vec::new(),
+            slot_snapshot: Default::default(),
+            loop_context: crate::test_resources::server_loop_context(),
+        };
+        view.guest.carried = Some(ItemStack::new("minecraft:stone", 8));
+        let mut drag = Some((0, vec![0, 1]));
+        quick_craft(&mut view, &mut drag, -999, 3, &rules);
+        assert!(drag.is_none());
+        assert!(view.get(0).is_none() && view.get(1).is_none());
+        assert_eq!(
+            view.guest.carried.as_ref().map(|stack| stack.count),
+            Some(8)
+        );
     }
 
     #[test]

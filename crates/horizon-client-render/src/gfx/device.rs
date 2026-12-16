@@ -561,16 +561,31 @@ async fn open_backend(
     allow_cpu: bool,
 ) -> std::result::Result<Opened, NoDevice> {
     let name = backends_name(backends);
+    let vulkan_req = (cfg!(not(target_os = "macos"))
+        && backends.with_env().contains(wgpu::Backends::VULKAN))
+    .then(crate::render_slots::vulkan_device::collect_once);
     let open = |dx12_compiler| {
-        wgpu::Instance::new(instance_descriptor(
-            backends,
-            Some(window),
-            allow_nonconformant,
-            dx12_compiler,
-        ))
+        let desc = instance_descriptor(backends, Some(window), allow_nonconformant, dx12_compiler);
+        if let Some(req) = vulkan_req
+            && !req.instance_extensions().is_empty()
+            && let Some(instance) = horizon_hdr::vulkan_interop::create_vulkan_instance(
+                &desc,
+                req.instance_extensions(),
+            )
+        {
+            return instance;
+        }
+        wgpu::Instance::new(desc)
     };
     let instance = open(wgpu::Dx12Compiler::Fxc);
-    let (surface, adapter) = match surface_and_adapter(&instance, window, offscreen).await {
+    let (surface, adapter) = match surface_and_adapter(
+        &instance,
+        window,
+        offscreen,
+        vulkan_req.and_then(|req| req.adapter_picker()),
+    )
+    .await
+    {
         Ok(found) => found,
         Err(NoDevice::Failed(e)) => return Err(NoDevice::Failed(format!("{name} surface: {e}"))),
         Err(NoDevice::NoAdapter(e)) => return Err(NoDevice::NoAdapter(format!("{name}: {e}"))),
@@ -690,6 +705,7 @@ async fn surface_and_adapter(
     instance: &wgpu::Instance,
     window: &Arc<Window>,
     offscreen: bool,
+    adapter_picker: Option<crate::render_slots::vulkan_device::PickAdapterFn>,
 ) -> std::result::Result<(Option<wgpu::Surface<'static>>, wgpu::Adapter), NoDevice> {
     let surface = if offscreen {
         None
@@ -700,6 +716,24 @@ async fn surface_and_adapter(
                 .map_err(|e| NoDevice::Failed(e.to_string()))?,
         )
     };
+    if let Some(picker) = adapter_picker
+        && let Some(raw_inst) = horizon_hdr::vulkan_interop::instance_raw_handle(instance)
+        && let Some(target_phys) = picker(raw_inst)
+    {
+        let adapters = instance.enumerate_adapters(wgpu::Backends::VULKAN).await;
+        if let Some(picked) = adapters.into_iter().find(|candidate| {
+            horizon_hdr::vulkan_interop::adapter_physical_device(candidate) == Some(target_phys)
+                && surface
+                    .as_ref()
+                    .is_none_or(|s| !s.get_capabilities(candidate).formats.is_empty())
+        }) {
+            return Ok((surface, picked));
+        }
+        log::warn!(
+            "Horizon Vulkan interop: adapter picker returned VkPhysicalDevice {target_phys:#x}, \
+             which matched no compatible Vulkan adapter; falling back to default selection"
+        );
+    }
     let adapter = instance
         .request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
@@ -733,7 +767,7 @@ async fn open_dxc(
         return None;
     };
     let instance = open(dx12_compiler::dxc(&dll));
-    let why = match surface_and_adapter(&instance, window, offscreen).await {
+    let why = match surface_and_adapter(&instance, window, offscreen, None).await {
         Ok((surface, adapter)) if dx12_compiler::same_adapter(fxc, &adapter.get_info()) => {
             log::info!(
                 "Horizon renderer: DirectX 12 compiles shaders with DXC ({}) on this {:?}",
@@ -763,9 +797,67 @@ const NO_GPU_DRIVER: &str = "No Metal graphics device found";
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 const NO_GPU_DRIVER: &str = "No Vulkan or OpenGL graphics driver found: Horizon needs the Vulkan loader \
      (libvulkan.so.1) and a Vulkan driver for your GPU (Mesa's, or NVIDIA's), or OpenGL through EGL";
+
+/// Privacy-safe JSON diagnostic report for `--gpu-diag`: enumerates wgpu adapters,
+/// downlevel capabilities, limits, and host CPU/RAM without user paths or hostnames.
+pub fn gpu_diag_json() -> String {
+    let machine = horizon_system::Machine::detect();
+    let ram = horizon_system::ram_bytes();
+    let workers = horizon_threads::worker_count();
+    let instance = wgpu::Instance::new(instance_descriptor(
+        wgpu::Backends::all(),
+        None,
+        true,
+        wgpu::Dx12Compiler::Fxc,
+    ));
+    let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()));
+    let adapter_entries: Vec<serde_json::Value> = adapters
+        .iter()
+        .map(|adapter| {
+            let info = adapter.get_info();
+            let limits = adapter.limits();
+            let downlevel = adapter.get_downlevel_capabilities();
+            let features = adapter.features();
+            serde_json::json!({
+                "name": info.name,
+                "vendor": info.vendor,
+                "device": info.device,
+                "device_type": format!("{:?}", info.device_type),
+                "backend": format!("{:?}", info.backend),
+                "driver": info.driver,
+                "driver_info": info.driver_info,
+                "supports_timestamps": features.contains(wgpu::Features::TIMESTAMP_QUERY),
+                "downlevel_flags": format!("{:?}", downlevel.flags),
+                "limits": {
+                    "max_texture_dimension_2d": limits.max_texture_dimension_2d,
+                    "max_texture_array_layers": limits.max_texture_array_layers,
+                    "max_storage_buffers_per_shader_stage": limits.max_storage_buffers_per_shader_stage,
+                    "max_storage_textures_per_shader_stage": limits.max_storage_textures_per_shader_stage,
+                    "max_compute_invocations_per_workgroup": limits.max_compute_invocations_per_workgroup,
+                    "max_buffer_size": limits.max_buffer_size,
+                    "max_storage_buffer_binding_size": limits.max_storage_buffer_binding_size,
+                }
+            })
+        })
+        .collect();
+
+    let report = serde_json::json!({
+        "system": {
+            "os": machine.os,
+            "arch": machine.arch,
+            "cpu_threads": machine.threads,
+            "cpu_cores": machine.cores,
+            "workers": workers,
+            "ram_bytes": ram,
+        },
+        "adapters": adapter_entries,
+    });
+    serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_owned())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{AdapterChoice, AdapterFailure, gives_way, pick_adapter};
+    use super::{AdapterChoice, AdapterFailure, gives_way, gpu_diag_json, pick_adapter};
     /// On a hybrid system, a GPU whose device fails to open (or can't present) gives way to an
     /// untried hardware adapter (iGPU) on the same backend, or to WARP when `allow_cpu` is true.
     /// Already-tried adapters are skipped so the search cannot loop.
@@ -807,5 +899,13 @@ mod tests {
         ];
         assert_eq!(pick_adapter(&no_other_hw, false), None);
         assert_eq!(pick_adapter(&no_other_hw, true), Some(1));
+    }
+
+    #[test]
+    fn gpu_diag_json_is_valid_and_contains_system_and_adapters() {
+        let json = gpu_diag_json();
+        let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid diag JSON");
+        assert!(parsed.get("system").is_some());
+        assert!(parsed["adapters"].is_array());
     }
 }
