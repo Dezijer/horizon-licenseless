@@ -91,7 +91,10 @@ impl Instances {
 
 impl Launcher {
     pub(super) fn reload_instances(&mut self) {
+        // One view for the Glass rail, command palette and Blocks sidebar.
+        // Do not rewrite or delete Java profiles saved by another launcher.
         self.instances.list = instances::list();
+        self.instances.list.retain(|i| i.java.is_none());
         // A picture may have come or gone with the change.
         self.instances
             .icons
@@ -106,39 +109,20 @@ impl Launcher {
             .as_deref()
             .unwrap_or(instances::DEFAULT);
         let list = &self.instances.list;
-        list.iter()
-            .find(|i| i.java.is_none() && i.id == id)
-            .or_else(|| list.iter().find(|i| i.java.is_none()))
+        list.iter().find(|i| i.id == id).or(list.first())
     }
 
-    /// The installed version `instance` plays: its own, else the launcher's.
+    /// The installed build this instance plays.
     pub(super) fn version_of(&self, instance: &Instance) -> Option<&String> {
-        match &instance.version {
-            Some(own) => self.installed.iter().find(|t| *t == own),
-            // Latest of its channel: on Stable the rule `Instance::resolve_version` uses, from
-            // the installed builds; else the launcher's version (which follows the newest
-            // Nightly; also what is left offline).
-            None => match instance.channel {
-                instances::Channel::Stable => horizon_launcher::nightly::stable_latest(
-                    &self.installed,
-                    self.launcher_version().map(String::as_str),
-                )
-                .and_then(|tag| self.installed.iter().find(|t| **t == tag))
-                .or_else(|| self.launcher_version()),
-                instances::Channel::Nightly => self.launcher_version(),
-            },
-        }
+        let tag = instance.installed_version(&self.installed, self.settings.selected.as_deref())?;
+        self.installed.iter().find(|installed| **installed == tag)
     }
 
-    /// Keeps the selected instance on `tag`, or lets it follow the launcher's version.
-    pub(super) fn pin_version(&mut self, tag: Option<String>) {
-        let Some(id) = self.selected_instance().map(|i| i.id.clone()) else {
-            return;
-        };
-        match instances::edit(&id, |m| m.version = tag) {
-            Ok(_) => self.reload_instances(),
-            Err(e) => self.client_error = Some(e),
-        }
+    /// Use an installed build for the instance Play starts and refresh its displayed pin.
+    pub(super) fn use_version_for(&mut self, id: &str, tag: &str) -> Result<(), String> {
+        instances::use_version_for(id, tag)?;
+        self.reload_instances();
+        Ok(())
     }
 
     pub(super) fn select_instance(&mut self, instance: &Instance) {
@@ -219,17 +203,12 @@ impl Launcher {
         let selected = self.selected_instance().map(|i| i.id.clone());
         let on_packs = self.page == Page::Mods && self.mods.on_modpacks();
         let mut out = Vec::new();
-        let mut group = None;
-        for i in self
-            .instances
-            .list
-            .clone()
-            .into_iter()
-            .filter(|i| i.java.is_none())
-        {
-            if i.group != group {
-                group = i.group.clone();
-                if let Some(g) = &group {
+        let mut group_key: Option<String> = None;
+        for i in self.instances.list.clone() {
+            let key = i.group.as_deref().map(str::to_lowercase);
+            if key != group_key {
+                group_key = key;
+                if let Some(g) = &i.group {
                     out.push(heading(g.to_uppercase()).into_any_element());
                 }
             }
@@ -314,6 +293,9 @@ impl Launcher {
 
     pub(super) fn open_instance_dialog(&mut self, editing: Option<Instance>) {
         self.version_menu = false;
+        self.minecraft_menu = false;
+        // Each instance's sheet opens at its top.
+        self.sheet_scroll = Scrollbar::default();
         // The hook fields start again from the saved instance, not from what was left typed, and
         // so does the memory box.
         self.launch = None;
@@ -377,17 +359,23 @@ impl Launcher {
         }
     }
 
-    /// Opens the dialog for a copy of the selected instance, named after it.
+    /// Opens the dialog for a copy of the selected instance, named after it and
+    /// starting on the build it plays: saving would otherwise hand the fresh
+    /// dialog's empty pin and Stable to `create_with_installation`, which
+    /// overwrites the copied values, and the copy would open the worlds it just
+    /// copied in another build. Both stay editable in the dialog.
     pub(super) fn start_copy(&mut self) {
-        let Some(name) = self.selected_instance().map(|i| i.name.clone()) else {
+        let Some(source) = self.selected_instance().cloned() else {
             return;
         };
         self.open_instance_dialog(None);
         self.servers
             .text(Field::InstanceName)
-            .set(format!("{name} copy"));
+            .set(format!("{} copy", source.name));
         if let Some(d) = &mut self.instances.dialog {
             d.copy = true;
+            d.pin = source.version.clone();
+            d.channel = source.channel;
         }
     }
 
@@ -466,10 +454,7 @@ impl Launcher {
                 return;
             }
         };
-        // A Horizon version picked but not installed downloads once the instance is saved.
-        let download = self
-            .draft_horizon()
-            .and_then(|tag| self.release_to_install(&tag));
+        let download = self.draft_download();
         // An edited instance switched to another game (`instances::switch`).
         let switch_to = self
             .instances
@@ -520,7 +505,8 @@ impl Launcher {
         let Some(d) = self.instances.dialog.as_mut() else {
             return;
         };
-        let download = download.filter(|_| plays_horizon);
+        let download =
+            download.filter(|release| plays_horizon && !self.removing.contains(&release.tag));
         let (java, name) = match (java, minecraft) {
             (Some(_), Some(None)) => {
                 d.error = Some(tr("Mojang's version list isn't here yet.").into());
@@ -538,16 +524,22 @@ impl Launcher {
         };
         d.busy = true;
         d.error = None;
+        let downloading = download.as_ref().map(|release| release.tag.clone());
         let task = cx.background_executor().spawn(async move {
+            let switch_to = switch_to.map(new_instance::with_loader).transpose()?;
             let id = match (editing, java) {
-                (Some(id), _) => {
-                    if let Some(to) = switch_to {
-                        instances::switch(&id, new_instance::with_loader(to)?)?;
-                    }
-                    id
-                }
+                (Some(id), _) => id,
                 (None, Some((j, mc))) => new_instance::create_java(&j, &name, &mc)?.id,
-                (None, None) => instances::create(&name, copy.as_deref())?.id,
+                (None, None) => {
+                    instances::create_with_installation(
+                        &name,
+                        copy.as_deref(),
+                        pin.clone(),
+                        channel,
+                        downloading.as_deref(),
+                    )?
+                    .id
+                }
             };
             // Finish fallible picture work before committing the edited metadata and commands.
             if let Some(png) = picture {
@@ -558,7 +550,10 @@ impl Launcher {
                     &horizon_launcher::desktop_seams::to_trash,
                 )?;
             }
-            let instance = instances::edit(&id, |m| {
+            instances::edit_installation(&id, downloading.as_deref(), |m| {
+                if let Some(game) = switch_to {
+                    game.apply_to(m);
+                }
                 m.name = Some(name);
                 m.group = group;
                 m.icon = icon;
@@ -576,8 +571,7 @@ impl Launcher {
                     m.version = pin;
                     m.channel = Some(channel);
                 }
-            })?;
-            Ok(instance)
+            })
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -613,6 +607,7 @@ impl Launcher {
                         }
                     }
                     Err(e) => {
+                        this.refresh_installed();
                         if let Some(d) = &mut this.instances.dialog {
                             d.busy = false;
                             d.error = Some(e);
@@ -1103,7 +1098,7 @@ impl Launcher {
             .find(|i| i.id == id)
             .map(|i| i.name.clone());
         match instances::delete_with_selection(id) {
-            Ok((_, saved)) => {
+            Ok((_, store_saved, _selection_saved)) => {
                 if let Some(name) = name {
                     crate::glass_toast::say(trf("Deleted {name}", &[("name", &name)]));
                 }
@@ -1113,7 +1108,13 @@ impl Launcher {
                 if self.settings.instance.as_deref() == Some(id) {
                     self.settings.instance = None;
                     self.save_settings();
-                } else if let Err(error) = saved {
+                    // save_settings just reported its own outcome; a failed
+                    // store save is separate news (the selection save's
+                    // outcome is covered by that save).
+                    if let Err(error) = store_saved {
+                        self.settings_save_error = Some(error);
+                    }
+                } else if let Err(error) = store_saved {
                     self.settings_save_error = Some(error);
                 }
                 self.reload_instances();

@@ -27,6 +27,7 @@ impl Game<'_> {
             direction: 0,
             sequence: 0,
         }));
+        self.local_client_break_progress(pos, -1);
         self.reset_attack_strength();
         true
     }
@@ -66,7 +67,15 @@ impl Game<'_> {
             self.mining = None;
             return true;
         }
+        // startDestroyBlock refuses a block outside the border before its creative branch, and
+        // continueDestroyBlock's creative break needs isWithinBounds too.
+        let within = self
+            .border
+            .contains(f64::from(hit.pos[0]), f64::from(hit.pos[2]));
         if self.creative {
+            if !within {
+                return false;
+            }
             if self.veto_mining_prediction(hit.pos, hit.face, true, 1.0) {
                 return false;
             }
@@ -105,6 +114,12 @@ impl Game<'_> {
         // when the server is done too (arismoko/horizon#1254).
         let progress = self.destroy_progress(hit.pos);
         if !same || start {
+            // MultiPlayerGameMode.startDestroyBlock: outside the border the
+            // client never starts (or predicts) a break, so it sends no
+            // packet and does not swing.
+            if !within {
+                return false;
+            }
             let proposed = if progress >= 1.0 { 1.0 } else { 0.0 };
             if self.veto_mining_prediction(hit.pos, hit.face, true, proposed) {
                 return false;
@@ -159,6 +174,7 @@ impl Game<'_> {
                 per_tick: 0.0,
                 ticks: 0,
             });
+            self.local_client_break_progress(hit.pos, -1);
             return true;
         }
         let Some((pos, last_face, done)) = self.remote.as_ref().and_then(|r| r.destroying) else {
@@ -192,6 +208,7 @@ impl Game<'_> {
                 r.destroy_delay = 5;
             }
             self.mining = None;
+            self.local_client_break_progress(pos, -1);
         } else {
             if last_face != face {
                 self.send(S::PlayerAction(play::PlayerAction {
@@ -204,12 +221,15 @@ impl Game<'_> {
             if let Some(r) = self.remote.as_mut() {
                 r.destroying = Some((pos, face, done));
             }
-            self.mining = Some(Mining {
+            let mining = Mining {
                 pos,
                 progress: done,
                 per_tick: 0.0,
                 ticks,
-            });
+            };
+            let stage = mining.stage().map_or(-1, i32::from);
+            self.mining = Some(mining);
+            self.local_client_break_progress(pos, stage);
         }
         true
     }
@@ -391,14 +411,28 @@ impl Game<'_> {
     /// under the use's sequence until the server acknowledges it (a use the
     /// server refused goes back). Only the blocks a hand opens or flips: a
     /// wooden or copper door, trapdoor or fence gate, a lever or a button;
-    /// whatever else the use changes waits for the server.
+    /// whatever else the use changes waits for the server. The one more
+    /// vanilla client branch: `BeehiveBlock.useItemOn`'s glass-bottle harvest
+    /// (not server-gated, unlike the shears branch, which predicts nothing)
+    /// resets the honey level and plays its fill here, so a beehive or bee
+    /// nest change the dry level produced is this client's to apply. This
+    /// stays out of `hand_operated`: on the host that set also decides a
+    /// guest's sounds are actor-excluded, and a guest's shears harvest is
+    /// the server's sound to everyone, actor included.
     pub(super) fn predict_use_body(
         &mut self,
         (changes, sounds): (&DryChanges, &Vec<DrySound>),
         seq: i32,
     ) {
         let facts = self.res.facts();
-        let predicted = |state: BlockStateId| hand_operated(&facts.get(state).name);
+        let predicted = |state: BlockStateId| {
+            let name = &facts.get(state).name;
+            hand_operated(name)
+                || matches!(
+                    name.trim_start_matches("minecraft:"),
+                    "beehive" | "bee_nest"
+                )
+        };
         if changes.is_empty()
             || !changes
                 .iter()

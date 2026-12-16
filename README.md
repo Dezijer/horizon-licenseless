@@ -1,44 +1,20 @@
 # Horizon Licenseless
 
-**[Скачать исходники офлайн-версии (ZIP)](https://github.com/Dezijer/horizon-licenseless/archive/refs/heads/download-without-sign-in.zip)** · [Открыть ветку офлайн-версии](https://github.com/Dezijer/horizon-licenseless/tree/download-without-sign-in)
+Форк [Horizon](https://github.com/horizon-rust/horizon) для **локальной одиночной игры без входа в Microsoft**. Ты на ветке `download-without-sign-in`. Ветка [`main`](https://github.com/Dezijer/horizon-licenseless/tree/main) следует оригинальному Horizon.
 
-Форк [Horizon](https://github.com/horizon-rust/horizon) от [Dezijer](https://github.com/Dezijer) для одиночной игры и серверов с `online-mode=false`. Ветка `download-without-sign-in` запускает клиент Horizon без аккаунта Microsoft. Серверы, которые требуют авторизацию Microsoft, отклонят подключение.
+**[Сборка и первый запуск](docs/fork/GETTING-STARTED.md)** · [ZIP с исходниками](https://github.com/Dezijer/horizon-licenseless/archive/refs/heads/download-without-sign-in.zip) · [Релизы форка](https://github.com/Dezijer/horizon-licenseless/releases)
 
-## Сборка и первый запуск
+## Что понадобится
 
-Готового установщика форка пока нет. Скачай ZIP по ссылке выше и распакуй его или клонируй нужную ветку:
+- Если в **Releases** нет опубликованной сборки, собери лаунчер сам. ZIP с исходниками не является установщиком.
+- Форк не включает игровые бинарники и ресурсы. Используй файлы Minecraft, которыми вправе пользоваться. Сборка лаунчера требует Rust; подготовка Minecraft 26.3 требует Java 25 и может требовать интернета.
+- Локальный профиль не даёт доступ к серверам, которые требуют авторизацию. Перед первым запуском сохрани копию существующего мира.
 
-```bash
-git clone --branch download-without-sign-in https://github.com/Dezijer/horizon-licenseless.git
-cd horizon-licenseless
-```
-
-Установи Rust 1.95 или новее и выполни в папке проекта:
-
-```bash
-cargo build --release --locked --manifest-path launcher/Cargo.toml
-```
-
-1. Запусти `launcher/target/release/horizon-launcher` (на Windows — `horizon-launcher.exe`).
-2. В разделе **Versions** установи сборку **Horizon**.
-3. Нажми **Download and prepare**, затем **Play**. Лаунчер скачает необходимые файлы с серверов Mojang и сверит контрольные суммы.
-
-Каталог **Versions** использует сборки движка оригинального Horizon. Для запуска без аккаунта нужен лаунчер, собранный из ветки форка по инструкции выше. Файлы Mojang не входят в ZIP с исходниками.
-
-## Многопоточность
-
-Horizon уже обрабатывает чанки в фоновых потоках. Для выделенного сервера можно включить параллельную обработку части тика в `server.toml`.
-
-```toml
-[engine]
-parallel_tick = true
-```
-
-[Документация клиента](docs/native-client.md) · [Настройка сервера](docs/hosting.md#parallel-tick-parallel_tick)
+Инструкция содержит команду сборки, проверку запуска и список сведений, которые помогут разобраться с ошибкой.
 
 ## Авторы и лицензия
 
-Оригинальный Horizon основал [Ludovic Marie](https://lu4ovic.com). Его развивают команда Horizon и [участники проекта](https://github.com/horizon-rust/horizon/graphs/contributors).
+Оригинальный Horizon основал [Ludovic Marie](https://lu4ovic.com). Его развивают команда Horizon и [участники проекта](https://github.com/horizon-rust/horizon/graphs/contributors), включая [участников периода GitLab](docs/gitlab-period-credits.md).
 
 Код Horizon распространяется по [GNU LGPL 3.0 или более поздней версии](LICENSE). Код, выпущенный до перехода с MIT, также доступен по [MIT](LICENSES/MIT.txt). Сторонние компоненты сохраняют свои [лицензии](THIRD_PARTY_NOTICES.md).
 

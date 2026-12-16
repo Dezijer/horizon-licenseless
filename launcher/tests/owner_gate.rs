@@ -1,22 +1,18 @@
-//! The owner gate from the outside: with no account that owns Minecraft: Java Edition in the
-//! launcher, neither `horizon-launcher play` nor the MCP server's play starts the game.
+//! End-to-end checks of the offline launcher's public CLI and MCP entry points.
+//! Synthetic fixtures only: no game, Microsoft credentials or downloads required.
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
-const REFUSED: &str = "Sign in with a Microsoft account that owns Minecraft: Java Edition to play.";
+const UNPREPARED: &str = "v2026.10.27.01 is not prepared yet";
 
-/// Fresh homes with one installed (not prepared) version and an offline name from an older
-/// launcher, as a player who played offline before the gate has.
-fn home(name: &str) -> PathBuf {
-    let root =
-        std::env::temp_dir().join(format!("horizon-owner-gate-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    let version = root.join("launcher/versions/v2026.10.27.01");
+fn home() -> tempfile::TempDir {
+    let root = tempfile::tempdir().unwrap();
+    let version = root.path().join("launcher/versions/v2026.10.27.01");
     std::fs::create_dir_all(&version).unwrap();
     std::fs::write(version.join(".installed"), "").unwrap();
     std::fs::write(
-        root.join("launcher/accounts.json"),
+        root.path().join("launcher/accounts.json"),
         r#"{"accounts":[],"selected":null,"offline":["Builder_1"],"offline_selected":"Builder_1"}"#,
     )
     .unwrap();
@@ -26,6 +22,11 @@ fn home(name: &str) -> PathBuf {
 fn launcher(root: &Path, args: &[&str]) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_horizon-launcher"));
     cmd.args(args)
+        .current_dir(root)
+        .env("HOME", root)
+        .env("LANG", "C")
+        .env("LC_ALL", "C")
+        .env_remove("HORIZON_LAUNCHER_DEVELOPER_OFFLINE")
         .env("HORIZON_HOME", root.join("game"))
         .env("HORIZON_LAUNCHER_HOME", root.join("launcher"))
         .env("XDG_DATA_HOME", root.join("data"))
@@ -44,53 +45,101 @@ fn text(out: &Output) -> String {
 }
 
 #[test]
-fn the_cli_refuses_to_play_without_an_owner() {
-    let root = home("cli");
-    let out = launcher(&root, &["play"]).output().unwrap();
+fn offline_cli_requires_preparation_not_a_microsoft_session() {
+    let temp = home();
+    let root = temp.path();
+    let out = launcher(root, &["play"]).output().unwrap();
     let said = text(&out);
     assert!(!out.status.success(), "{said}");
-    assert!(said.contains(REFUSED), "{said}");
-    assert!(said.contains("horizon-launcher account sign-in"), "{said}");
+    assert!(said.contains(UNPREPARED), "{said}");
+    assert!(!said.contains("Sign in"), "{said}");
+    assert!(
+        said.contains("horizon-launcher prepare --version"),
+        "{said}"
+    );
     // Nothing of the game ran, and a refusal doesn't rewrite the accounts.
     assert!(!root.join("game/sessions").exists());
     let accounts = std::fs::read_to_string(root.join("launcher/accounts.json")).unwrap();
     assert!(accounts.contains("Builder_1"), "{accounts}");
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
-fn prepare_download_explains_the_sign_in_requirement() {
-    let root = home("prepare-download");
-    std::fs::copy(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../research-lock.json"),
-        root.join("launcher/versions/v2026.10.27.01/research-lock.json"),
+fn offline_cli_rejects_requested_accounts_without_creating_sessions() {
+    let temp = home();
+    let root = temp.path();
+    let out = launcher(root, &["play", "--account", "Builder_1"])
+        .output()
+        .unwrap();
+    let said = text(&out);
+    assert!(!out.status.success(), "{said}");
+    assert!(said.contains("does not use a Microsoft account"), "{said}");
+    assert!(!root.join("game/sessions").exists());
+}
+
+/// A local executable stands in for the game; these are the actual arguments and
+/// inherited environment of the process that the CLI starts, not a source-code check.
+#[cfg(target_os = "linux")]
+#[test]
+fn offline_cli_launches_a_prepared_local_fixture_without_account_state() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = home();
+    let root = temp.path();
+    let version = root.join("launcher/versions/v2026.10.27.01");
+    let resources = version.join(".local/horizon-client/26.3");
+    std::fs::create_dir_all(&resources).unwrap();
+    std::fs::write(
+        version.join("research-lock.json"),
+        r#"{"minecraft":{"version":"26.3"}}"#,
     )
     .unwrap();
-    let out = launcher(
-        &root,
-        &["prepare", "--download", "--version", "v2026.10.27.01"],
+    std::fs::write(resources.join("horizon-resources.json"), "{}").unwrap();
+    let probe = version.join("horizon-client");
+    std::fs::write(
+        &probe,
+        r#"#!/bin/sh
+set -e
+test -z "$HORIZON_SESSION_FILE" 2>/dev/null || exit 1
+test -z "$HORIZON_ACCOUNT_SESSIONS" 2>/dev/null || exit 1
+test -z "$HORIZON_LAUNCHER_EXE" 2>/dev/null || exit 1
+printf '%s\n' "$@" > "$HORIZON_PROBE"
+"#,
     )
-    .current_dir(&root)
-    .env("HOME", &root)
-    .env("HORIZON_LAUNCHER_TRASH", root.join("trash"))
-    .env("HORIZON_LAUNCHER_CLIPBOARD", root.join("clipboard"))
-    .env("HORIZON_LAUNCHER_DESKTOP", root.join("desktop"))
-    .output()
     .unwrap();
-    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
-    assert!(out.stdout.is_empty(), "{}", text(&out));
-    assert_eq!(
-        String::from_utf8_lossy(&out.stderr).trim(),
-        "error: Sign in with a Microsoft account that owns Minecraft: Java Edition to download 26.3 from Mojang."
+    std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let captured = root.join("probe-args.txt");
+    let out = launcher(root, &["play", "--world", "Local test"])
+        .env("HORIZON_SESSION_FILE", "unexpected-session")
+        .env("HORIZON_ACCOUNT_SESSIONS", "unexpected-sessions")
+        .env("HORIZON_LAUNCHER_EXE", "unexpected-launcher")
+        .env("HORIZON_PROBE", &captured)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out));
+    let captured = std::fs::read_to_string(captured).unwrap();
+    let args = captured.lines().collect::<Vec<_>>();
+    assert!(
+        args.windows(2)
+            .any(|a| a == ["--resources", resources.to_str().unwrap()]),
+        "{args:?}"
     );
-    assert!(!root.join("launcher/minecraft").exists());
-    let _ = std::fs::remove_dir_all(&root);
+    assert!(
+        args.windows(2).any(|a| a == ["--world", "Local test"]),
+        "{args:?}"
+    );
+    assert!(
+        !args
+            .iter()
+            .any(|a| a.starts_with("--session") || a.starts_with("--server")),
+        "{args:?}"
+    );
+    assert!(!root.join("game/sessions").exists());
 }
 
 #[test]
-fn the_mcp_server_refuses_to_play_without_an_owner() {
-    let root = home("mcp");
-    let mut child = launcher(&root, &["mcp"])
+fn offline_mcp_requires_preparation_not_a_microsoft_session() {
+    let temp = home();
+    let root = temp.path();
+    let mut child = launcher(root, &["mcp"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -113,6 +162,6 @@ fn the_mcp_server_refuses_to_play_without_an_owner() {
         .expect("a reply to play");
     assert_eq!(reply["result"]["isError"], true, "{reply}");
     let said = reply["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(said.contains(REFUSED), "{said}");
-    let _ = std::fs::remove_dir_all(&root);
+    assert!(said.contains(UNPREPARED), "{said}");
+    assert!(!said.contains("Sign in"), "{said}");
 }

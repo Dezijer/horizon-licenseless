@@ -21,6 +21,9 @@ pub(super) enum NewKind {
     Modded,
 }
 
+/// Both window layouts must offer the same launchable instance types.
+pub(super) const AVAILABLE_KINDS: [(NewKind, &str); 1] = [(NewKind::Horizon, "Horizon")];
+
 /// What a new Java instance plays.
 #[derive(Clone, Debug)]
 pub(super) struct JavaChoice {
@@ -240,9 +243,10 @@ impl Launcher {
     pub(super) fn kind_tabs(&self, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
         let now = self.instances.dialog.as_ref().map(|d| d.java.kind);
-        div().flex().gap(px(4.)).children(
-            [(NewKind::Horizon, "Horizon")]
-            .map(|(kind, label)| {
+        div()
+            .flex()
+            .gap(px(4.))
+            .children(AVAILABLE_KINDS.map(|(kind, label)| {
                 shell::tab(
                     format!("new-kind-{label}"),
                     tr(label),
@@ -253,8 +257,7 @@ impl Launcher {
                     this.pick_kind(kind, cx);
                     cx.notify();
                 }))
-            }),
-        )
+            }))
     }
 
     /// A Java kind's part of the dialog: the version (search, kinds, list), the loader for

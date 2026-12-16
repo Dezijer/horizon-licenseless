@@ -16,10 +16,18 @@ pub fn client_as(tag: &str, who: Option<&str>) -> Result<Command, String> {
     if developer {
         crate::developer_offline::require_capability(tag)?;
     }
-    need_prepared(tag)?;
-    play_step("checking the game's assets");
+    let prepared_step = PlayStepTimer::start("checking prepared files");
+    if let Err(e) = need_prepared(tag) {
+        prepared_step.failed(PlayStepFailure::Unavailable);
+        return Err(e);
+    }
+    prepared_step.done();
+    let assets_step = PlayStepTimer::start("checking the game's assets");
     complete_assets(tag);
+    assets_step.done();
+    let index_step = PlayStepTimer::start("syncing the registry index");
     crate::browser::horizon::before_play(&game_home());
+    index_step.done();
     let mut cmd = client_command(tag);
     if developer {
         crate::developer_offline::mark(&mut cmd);
