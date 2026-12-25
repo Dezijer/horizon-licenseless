@@ -26,6 +26,7 @@ use horizon_client::fast_hash::{FxHashMap, FxHashSet};
 use horizon_client::join_seq::{JoinList, Joined, ResidentList};
 use horizon_client::mobs::Who;
 use horizon_client::mobs::leash::{Holder, Pending};
+use horizon_core::geometry::Vec3;
 use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -41,6 +42,8 @@ const FAR_ANSWER_TICKS: u64 = 100;
 /// region.
 const FAR_TARGET_RETRY_TICKS: u64 = 20;
 
+type PetReplies = FxHashMap<u32, std::sync::mpsc::Receiver<(u128, Vec3)>>;
+
 /// What a game keeps about entities crossing between regions.
 #[derive(Default)]
 pub(super) struct Crossing {
@@ -50,6 +53,9 @@ pub(super) struct Crossing {
     held: Vec<Parcel>,
     /// Mobs whose target is in another region: the target's UUID and the question asked about it.
     targets: FxHashMap<u32, FarRef>,
+    /// A server game shares this crossing across level passes, but only the
+    /// current level's pets can consume or invalidate their landing checks.
+    pets: FxHashMap<Dim, PetReplies>,
     /// Mobs whose lead's holder is in another region: the question asked about the holder.
     leashes: FxHashMap<u32, FarRef>,
     /// Mobs that go where another entity stands at the next hand-off (a lead's holder in another region): the
@@ -101,7 +107,11 @@ pub(super) struct Parcel {
     dropped: Vec<super::ItemEntity>,
     orbs: Vec<super::ExperienceOrb>,
     projectiles: Vec<horizon_client::projectiles::Projectile>,
-    falling: Vec<super::FallingBlock>,
+    #[expect(
+        clippy::vec_box,
+        reason = "parcels move already-boxed rows between regions without reallocation"
+    )]
+    falling: Vec<Box<super::FallingBlock>>,
     armor_stands: Vec<horizon_client::entities::ArmorStand>,
     cushions: Vec<horizon_client::entities::Cushion>,
     others: Vec<super::commands::OtherEntity>,
@@ -109,11 +119,15 @@ pub(super) struct Parcel {
     boats: Vec<super::boats::Boat>,
     carts: Vec<super::minecarts::Minecart>,
     crystals: Vec<super::dragon::Crystal>,
+    dragons: Vec<super::dragon::Dragon>,
     breath_clouds: Vec<super::dragon::Breath>,
     tridents: Vec<super::trident::ThrownTrident>,
     rockets: Vec<super::fireworks::Rocket>,
     ominous_spawners: Vec<super::ominous_item_spawner::OminousItemSpawner>,
     tnts: Vec<super::tnt::PrimedTnt>,
+    paintings: Vec<horizon_client::entities::Painting>,
+    item_frames: Vec<horizon_client::entities::ItemFrame>,
+    fangs: Vec<super::fangs::Fangs>,
     memory: Memory,
     far: Vec<Far>,
 }
@@ -121,6 +135,9 @@ pub(super) struct Parcel {
 /// What a game remembers of entities by id, outside their own structs.
 #[derive(Default)]
 struct Memory {
+    off_level: Vec<(u32, super::persist::OffLevel)>,
+    anon: Vec<(&'static str, Vec3, horizon_core::nbt::Tag)>,
+    stored_items: super::save_together::StoredItems,
     attachments: Vec<(u32, horizon_mod_runtime::attachments::Attachments)>,
     uuids: Vec<(u32, [i32; 4])>,
     raw: Vec<(u32, horizon_core::nbt::Tag)>,
@@ -142,12 +159,23 @@ struct Memory {
 }
 
 impl Crossing {
+    fn take_pet_replies(&mut self, dim: Dim) -> PetReplies {
+        self.pets.remove(&dim).unwrap_or_default()
+    }
+
+    fn absorb_pet_replies(&mut self, other: &mut Crossing) {
+        for (dim, replies) in other.pets.drain() {
+            self.pets.entry(dim).or_default().extend(replies);
+        }
+    }
+
     /// What a region game that merges into this one, or goes home, kept about crossings.
     pub(super) fn absorb(&mut self, other: &mut Crossing) {
         self.waiting.append(&mut other.waiting);
         self.held.append(&mut other.held);
         self.targets.extend(other.targets.drain());
         self.leashes.extend(other.leashes.drain());
+        self.absorb_pet_replies(other);
         self.follow.extend(other.follow.drain());
         self.trips.append(&mut other.trips);
         other.arrivals_stuck = 0;
@@ -185,7 +213,10 @@ impl Crossing {
 
     /// Bounded human-readable sample entries for parcels still in `held` / `waiting` for `dim`.
     pub(super) fn parcel_samples_in_dim(&self, dim: Dim, out: &mut Vec<String>, limit: usize) {
-        for (label, list) in [("held-parcel", &self.held), ("waiting-parcel", &self.waiting)] {
+        for (label, list) in [
+            ("held-parcel", &self.held),
+            ("waiting-parcel", &self.waiting),
+        ] {
             for p in list.iter().filter(|p| p.dim.is_none_or(|d| d == dim)) {
                 p.push_samples(label, out, limit);
                 if out.len() >= limit {
@@ -219,11 +250,15 @@ impl Parcel {
             + self.boats.len()
             + self.carts.len()
             + self.crystals.len()
+            + self.dragons.len()
             + self.breath_clouds.len()
             + self.tridents.len()
             + self.rockets.len()
             + self.ominous_spawners.len()
             + self.tnts.len()
+            + self.paintings.len()
+            + self.item_frames.len()
+            + self.fangs.len()
             + self
                 .memory
                 .gateway_arrivals
@@ -246,11 +281,15 @@ impl Parcel {
         ids.extend(self.boats.iter().map(|b| b.id));
         ids.extend(self.carts.iter().map(|c| c.id));
         ids.extend(self.crystals.iter().map(|c| c.id));
+        ids.extend(self.dragons.iter().flat_map(|d| d.entity_ids()));
         ids.extend(self.breath_clouds.iter().map(|b| b.id));
         ids.extend(self.tridents.iter().map(|t| t.id));
         ids.extend(self.rockets.iter().map(|r| r.id));
         ids.extend(self.ominous_spawners.iter().map(|o| o.id));
         ids.extend(self.tnts.iter().map(|t| t.id));
+        ids.extend(self.paintings.iter().map(|p| p.id));
+        ids.extend(self.item_frames.iter().map(|f| f.id));
+        ids.extend(self.fangs.iter().map(|f| f.id));
         ids.extend(
             self.memory
                 .gateway_arrivals
@@ -326,6 +365,9 @@ impl Parcel {
         for c in &self.crystals {
             consider(c.id, c.join_seq());
         }
+        for d in &self.dragons {
+            consider(d.id, d.join_seq());
+        }
         for b in &self.breath_clouds {
             consider(b.id, b.join_seq());
         }
@@ -360,7 +402,13 @@ impl Parcel {
             push(&m.kind.id, m.id, m.position.x, m.position.y, m.position.z);
         }
         for d in &self.dropped {
-            push("minecraft:item", d.id, d.position.x, d.position.y, d.position.z);
+            push(
+                "minecraft:item",
+                d.id,
+                d.position.x,
+                d.position.y,
+                d.position.z,
+            );
         }
         for o in &self.orbs {
             push(
@@ -413,6 +461,15 @@ impl Parcel {
                 c.position.z,
             );
         }
+        for d in &self.dragons {
+            push(
+                "minecraft:ender_dragon",
+                d.id,
+                d.position.x,
+                d.position.y,
+                d.position.z,
+            );
+        }
         for b in &self.breath_clouds {
             push(
                 "minecraft:area_effect_cloud",
@@ -450,7 +507,13 @@ impl Parcel {
             );
         }
         for t in &self.tnts {
-            push("minecraft:tnt", t.id, t.position.x, t.position.y, t.position.z);
+            push(
+                "minecraft:tnt",
+                t.id,
+                t.position.x,
+                t.position.y,
+                t.position.z,
+            );
         }
     }
 }
@@ -494,17 +557,15 @@ fn take_from<T: Joined, const DIRECT: bool>(
     at: impl Fn(&T) -> Option<(f64, f64)>,
 ) -> Vec<(usize, T)> {
     let mut places = Vec::new();
-    let taken: Vec<T> = list
-        .extract_if(
-            |item| match at(item).and_then(|(x, z)| route.of_block(x, z)) {
-                Some(r) => {
-                    places.push(r);
-                    true
-                }
-                None => false,
-            },
-        )
-        .collect();
+    let taken = list.extract_if(
+        |item| match at(item).and_then(|(x, z)| route.of_block(x, z)) {
+            Some(r) => {
+                places.push(r);
+                true
+            }
+            None => false,
+        },
+    );
     places.into_iter().zip(taken).collect()
 }
 
@@ -514,15 +575,13 @@ fn take_by_id<T: Joined, const DIRECT: bool>(
     id_of: impl Fn(&T) -> u32,
 ) -> Vec<(usize, T)> {
     let mut places = Vec::new();
-    let taken: Vec<T> = list
-        .extract_if(|item| match dest_of.get(&id_of(item)).copied() {
-            Some(r) => {
-                places.push(r);
-                true
-            }
-            None => false,
-        })
-        .collect();
+    let taken = list.extract_if(|item| match dest_of.get(&id_of(item)).copied() {
+        Some(r) => {
+            places.push(r);
+            true
+        }
+        None => false,
+    });
     places.into_iter().zip(taken).collect()
 }
 
@@ -532,17 +591,15 @@ fn take_resident<T: Joined>(
     at: impl Fn(&T) -> Option<(f64, f64)>,
 ) -> Vec<(usize, T)> {
     let mut places = Vec::new();
-    let taken: Vec<T> = list
-        .extract_if(
-            |item| match at(item).and_then(|(x, z)| route.of_block(x, z)) {
-                Some(r) => {
-                    places.push(r);
-                    true
-                }
-                None => false,
-            },
-        )
-        .collect();
+    let taken = list.extract_if(
+        |item| match at(item).and_then(|(x, z)| route.of_block(x, z)) {
+            Some(r) => {
+                places.push(r);
+                true
+            }
+            None => false,
+        },
+    );
     places.into_iter().zip(taken).collect()
 }
 
@@ -656,12 +713,475 @@ impl Game<'_> {
         out
     }
 
+    /// Check a landing on the owner's thread. The pet stays here until a safe
+    /// position is available, then travels in the ordinary stray parcel.
+    fn follow_remote_owners(&mut self, owner: &dyn Fn((i32, i32)) -> Option<RegionId>) {
+        use horizon_client::lan::playerdata::ints_uuid;
+        use horizon_client::mobs::tame::{PetTeleport, mobile_pet_owner, teleport_offsets};
+        use std::sync::mpsc::{TryRecvError, channel};
+
+        let Some(host) = &self.lan else { return };
+        let dim = self.dim;
+        let ticking = self.entity_ticking_area();
+        let mut roster = None;
+        let mut pending = self.regions.crossing.take_pet_replies(dim);
+        for i in 0..self.mobs.len() {
+            let m = &self.mobs[i];
+            if !m.extra.tame {
+                continue;
+            }
+            let id = m.id;
+            let reply = pending.remove(&id);
+            if reply.is_none() && !m.age.is_multiple_of(10) {
+                continue;
+            }
+            let Some(uuid) = mobile_pet_owner(m).map(ints_uuid) else {
+                continue;
+            };
+            let (x, z) = (m.position.x.floor() as i32, m.position.z.floor() as i32);
+            if !self.world.loaded(x, z) || !ticking(x, z) {
+                continue;
+            }
+            let others = roster.get_or_insert_with(|| host.hub.roster_others_list());
+            let Some(place) = others
+                .iter()
+                .find(|e| e.uuid == uuid)
+                .and_then(|e| e.place.as_ref())
+            else {
+                continue;
+            };
+            if Dim::from_id(&place.dimension) != dim
+                || place.game_mode == 3
+                || place.health <= 0.0
+                || distance_sq(m.position, place.position) < 144.0
+            {
+                continue;
+            }
+            if let Some(rx) = reply {
+                // Ignore stale answers if ownership changed, the player moved away
+                // from the landing area, or the destination region went home.
+                match rx.try_recv() {
+                    Ok((who, to))
+                        if who == uuid
+                            && distance_sq(to, place.position) < 36.0
+                            && owner(((to.x.floor() as i32) >> 4, (to.z.floor() as i32) >> 4))
+                                .is_some() =>
+                    {
+                        self.mobs.update(i, |m| {
+                            horizon_client::mobs::living::teleports::snap_to(m, to);
+                            m.nav_stop();
+                        });
+                    }
+                    Err(TryRecvError::Empty) => {
+                        self.regions
+                            .crossing
+                            .pets
+                            .entry(dim)
+                            .or_default()
+                            .insert(id, rx);
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            let pet = PetTeleport::new(m);
+            let attempts = self
+                .mobs
+                .update(i, |m| teleport_offsets(m).collect::<Vec<_>>());
+            let (tx, rx) = channel();
+            self.regions
+                .crossing
+                .pets
+                .entry(dim)
+                .or_default()
+                .insert(id, rx);
+            self.regions.tasks.entity(
+                uuid,
+                move |game| {
+                    if game.dim != dim {
+                        return;
+                    }
+                    let Some(host) = &game.lan else { return };
+                    let Some(g) =
+                        host.hub.guests.iter().find(|g| {
+                            g.uuid == uuid && host.hub.here(g) && !g.dead && !g.spectator()
+                        })
+                    else {
+                        return;
+                    };
+                    let [x, y, z] = g.position;
+                    let w = game.mob_world_base_without_teams(&[]);
+                    if let Some(to) = pet.landing(&w, Vec3::new(x, y, z), attempts) {
+                        let _ = tx.send((uuid, to));
+                    }
+                },
+                None,
+                self.regions.abandoned.as_deref(),
+            );
+        }
+    }
+
+    /// All games have parked. A vehicle the player takes on leaving has
+    /// to stay with that player until the player file has been written.
+    pub(super) fn stop_handover(
+        &mut self,
+        workers: &mut [&mut Game<'static>],
+        shared: &super::regions::SetShared,
+    ) {
+        let mut columns = FxHashMap::default();
+        let mut prepare = |game: &mut Game<'_>, index: usize| {
+            game.adopt_parcels_for_terminal_write();
+            game.spawn_loaded_entities();
+            game.sweep_removals_before_save();
+            game.unique_entity_uuids();
+            game.keep_terminal_references();
+            for &key in game.world.chunks.keys() {
+                columns.insert(key, index);
+            }
+        };
+        prepare(self, 0);
+        for (index, w) in workers.iter_mut().enumerate() {
+            prepare(w, index + 1);
+        }
+
+        // Unclaimed columns stay with each source. Terminal writes flush in
+        // order, so each merge sees the preceding writer's stored record.
+        // Respect the same fence as chunk_owned_by_other_region.
+        // The resident set is out of the server while the workers are parked.
+        let owners: FxHashMap<_, _> = workers
+            .iter()
+            .enumerate()
+            .filter_map(|(i, w)| w.regions.link.as_ref().map(|link| (link.id, i + 1)))
+            .collect();
+        let lent = self.streaming.lent.clone();
+        let have_worker = !workers.is_empty();
+        let writer = |key, source| {
+            if let Some(owner) = shared.map.owner_of_chunk(key) {
+                owners
+                    .get(&owner.id)
+                    .copied()
+                    .or_else(|| shared.server_holds(key).then_some(0))
+            } else if source == 0
+                && lent.as_ref().is_some_and(|l| l.contains(&key))
+                && !shared.server_holds(key)
+            {
+                // No worker claims the section, so any parked worker can merge it.
+                have_worker.then_some(1)
+            } else {
+                Some(source)
+            }
+        };
+        let mut moving = Vec::new();
+        loop {
+            let mut present = FxHashSet::default();
+            let mut plans = Vec::new();
+            let mut register = |game: &mut Game<'_>, index: usize| {
+                let indexed = game.begin_save_index();
+                let root = |id| {
+                    super::persist::root_vehicle(id, |v| {
+                        if game.persist.off_level.contains_key(&v) {
+                            game.passenger_object_vehicle(v)
+                        } else {
+                            game.save_vehicle_of(v)
+                        }
+                    })
+                };
+                let ridden: FxHashSet<_> = game
+                    .lan
+                    .as_ref()
+                    .into_iter()
+                    .flat_map(|h| game.ridden_by_others(&h.hub.guests, game.dim.id(), None, true))
+                    .map(root)
+                    .collect();
+                let mut plan = Vec::new();
+                // The root decides whether and where the whole tree saves.
+                // Its passengers need neither a chunk save of their own nor residency.
+                let inventory = game.collect_save_entity_inventory();
+                let saveable: FxHashMap<_, _> = inventory
+                    .iter()
+                    .filter(|e| e.saveable)
+                    .map(|e| (e.id, e))
+                    .collect();
+                for id in inventory
+                    .iter()
+                    .map(|e| e.id)
+                    .chain(game.persist.off_level.keys().copied())
+                {
+                    let vehicle = root(id);
+                    let Some(entity) = saveable.get(&vehicle) else {
+                        continue;
+                    };
+                    let key = game.world.chunks.canonical(entity.chunk);
+                    let Some(to) = columns.get(&key).copied().or_else(|| writer(key, index)) else {
+                        log::error!(
+                            "regions: no writer at stop for {} {} in unloaded chunk {:?} of {}",
+                            entity.kind,
+                            vehicle,
+                            key,
+                            game.dim.id()
+                        );
+                        continue;
+                    };
+                    let uuid = game.persist.uuids.get(&id).copied();
+                    if to == index || ridden.contains(&vehicle) {
+                        if let Some(uuid) = uuid {
+                            present.insert((to, uuid));
+                        }
+                    } else {
+                        plan.push((id, uuid, to));
+                    }
+                }
+                game.end_save_index(indexed);
+                plans.push(plan);
+            };
+            register(self, 0);
+            for (index, w) in workers.iter_mut().enumerate() {
+                register(w, index + 1);
+            }
+
+            // Reject before moving anything. A detached rider may now be
+            // rooted in another column, so build a fresh inventory on conflict.
+            let mut routes = Vec::new();
+            for plan in plans {
+                let mut dest = FxHashMap::default();
+                let mut rejected = FxHashMap::default();
+                for (id, uuid, to) in plan {
+                    if let Some(uuid) = uuid
+                        && !present.insert((to, uuid))
+                    {
+                        log::warn!("regions: the destination already has UUID {uuid:?} at stop");
+                        rejected.insert(id, to);
+                    } else {
+                        dest.insert(id, to);
+                    }
+                }
+                routes.push((dest, rejected));
+            }
+            let mut removed = false;
+            let mut unresolved = false;
+            for (index, (_, conflicts)) in routes.iter().enumerate() {
+                if conflicts.is_empty() {
+                    continue;
+                }
+                let count = if index == 0 {
+                    self.take_terminal_trees(conflicts, None)
+                } else {
+                    workers[index - 1].take_terminal_trees(conflicts, None)
+                };
+                removed |= count != 0;
+                unresolved |= count != conflicts.len();
+            }
+            if removed {
+                continue;
+            }
+            if unresolved {
+                log::warn!(
+                    "regions: leaving conflicting entities that could not be taken in their original game"
+                );
+            }
+            for (index, (dest, _)) in routes.iter().enumerate() {
+                if !dest.is_empty() {
+                    if index == 0 {
+                        self.take_terminal_trees(dest, Some(&mut moving));
+                    } else {
+                        workers[index - 1].take_terminal_trees(dest, Some(&mut moving));
+                    }
+                }
+            }
+            break;
+        }
+        for (index, parcel) in moving {
+            if index == 0 {
+                self.adopt_parcel_now(parcel);
+            } else {
+                workers[index - 1].adopt_parcel_now(parcel);
+            }
+        }
+    }
+
+    /// Either end can move. Resolve both while the original game still
+    /// knows the UUIDs, including those of holders that will be rejected.
+    fn keep_terminal_references(&mut self) {
+        self.keep_terminal_mob_references();
+        for i in 0..self.creatures.projectiles.len() {
+            let owner = self.projectile_owner_uuid(i);
+            let p = &self.creatures.projectiles[i];
+            let mut target = p.target_uuid;
+            if target.is_none()
+                && let horizon_client::projectiles::ProjectileKind::ShulkerBullet {
+                    target: Some(who),
+                    ..
+                } = &p.kind
+            {
+                target = self.save_who_uuid(*who);
+            }
+            self.creatures.projectiles.update(i, |p| {
+                p.owner_uuid = owner;
+                p.target_uuid = target;
+            });
+        }
+        for i in 0..self.tnts.len() {
+            let t = &self.tnts[i];
+            if t.primer.is_none()
+                && let Some(uuid) = self.tnt_owner_uuid(t.owner, t.guest)
+            {
+                self.tnts.update(i, |t| {
+                    t.primer = Some(horizon_client::lan::playerdata::ints_uuid(uuid))
+                });
+            }
+        }
+        self.fangs.list.for_each_mut(|f| {
+            f.owner_uuid = self.persist.uuid_of(f.owner).or(f.owner_uuid);
+        });
+        for i in 0..self.mobs.len() {
+            if let Some(Holder::Mob(id) | Holder::Boat(id)) = self.mobs[i].extra.leash {
+                let uuid = self.uuid_for(id);
+                let mob = &mut self.mobs[i];
+                mob.extra.leash = None;
+                mob.extra.leash_pending = Some(Pending::Uuid(uuid));
+            }
+        }
+        for i in 0..self.boats.len() {
+            if let Some(Holder::Mob(id) | Holder::Boat(id)) = self.boats[i].leash {
+                let uuid = self.uuid_for(id);
+                self.boats.update(i, |boat| {
+                    boat.leash = None;
+                    boat.leash_pending = Some(Pending::Uuid(uuid));
+                });
+            }
+        }
+    }
+
+    fn take_terminal_trees(
+        &mut self,
+        dest: &FxHashMap<u32, usize>,
+        moving: Option<&mut Vec<(usize, Parcel)>>,
+    ) -> usize {
+        let mut rejected = FxHashSet::default();
+        let mut parcels: FxHashMap<usize, Parcel> = FxHashMap::default();
+        if !self.persist.off_level.is_empty() {
+            // Recover a retained rider before deleting the vehicle's slots.
+            // The next pass routes it by its own position.
+            if moving.is_none() {
+                let indexed = self.begin_save_index();
+                let detached: Vec<_> = self
+                    .persist
+                    .off_level
+                    .keys()
+                    .copied()
+                    .filter(|id| {
+                        !dest.contains_key(id)
+                            && self
+                                .passenger_object_vehicle(*id)
+                                .is_some_and(|v| dest.contains_key(&v))
+                    })
+                    .collect();
+                self.end_save_index(indexed);
+                for id in detached {
+                    use super::persist::OffLevel;
+                    match self.persist.off_level.remove(&id).unwrap() {
+                        OffLevel::Mob(mut mob) => {
+                            mob.extra.mount = None;
+                            self.mobs.push(mob);
+                        }
+                        OffLevel::Boat(boat) => self.boats.push(boat),
+                        OffLevel::Cart(cart) => self.carts.push(cart),
+                    }
+                }
+            }
+            for (id, object) in self
+                .persist
+                .off_level
+                .extract_if(|id, _| dest.contains_key(id))
+            {
+                if moving.is_none() {
+                    rejected.insert(id);
+                } else {
+                    parcels
+                        .entry(dest[&id])
+                        .or_default()
+                        .memory
+                        .off_level
+                        .push((id, object));
+                }
+            }
+        }
+        macro_rules! take {
+            ($list:ident) => {
+                take!($list, self.$list)
+            };
+            ($field:ident, $list:expr) => {
+                for item in $list.extract_if(|item| dest.contains_key(&item.id)) {
+                    if moving.is_none() {
+                        rejected.insert(item.id);
+                    } else {
+                        parcels.entry(dest[&item.id]).or_default().$field.push(item);
+                    }
+                }
+            };
+        }
+        take!(mobs);
+        take!(dropped);
+        take!(orbs);
+        take!(projectiles, self.creatures.projectiles);
+        take!(falling);
+        take!(armor_stands);
+        take!(cushions);
+        take!(others);
+        take!(general, self.resident_entities.general.rows);
+        take!(boats);
+        take!(carts);
+        take!(crystals);
+        take!(dragons, self.dragon);
+        take!(breath_clouds);
+        take!(tridents);
+        take!(rockets);
+        take!(ominous_spawners);
+        take!(tnts);
+        take!(paintings);
+        take!(item_frames);
+        take!(fangs, self.fangs.list);
+        // The holder keeps its own entity. A passenger whose parent
+        // was rejected travels as a root, retaining any riders of its own.
+        if !rejected.is_empty() {
+            for mob in self.mobs.iter_mut() {
+                if mob.extra.mount.is_some_and(|id| rejected.contains(&id)) {
+                    mob.extra.mount = None;
+                }
+            }
+            for stand in self.armor_stands.iter_mut() {
+                if stand.vehicle.is_some_and(|id| rejected.contains(&id)) {
+                    stand.vehicle = None;
+                }
+            }
+            for row in self.resident_entities.general.rows.iter_mut() {
+                if row.mount.is_some_and(|id| rejected.contains(&id)) {
+                    row.mount = None;
+                }
+            }
+            for &id in &rejected {
+                self.unlink_passenger(id);
+                self.persist.passenger_slots.remove(&id);
+                self.forget_entity(id);
+            }
+        }
+        if let Some(moving) = moving {
+            for parcel in parcels.values_mut() {
+                self.pack_memory(parcel);
+            }
+            moving.extend(parcels);
+        }
+        self.bind_lan_residents();
+        rejected.len()
+    }
+
     /// Takes out of this game every entity that stands in a chunk it does not hold and another region (`owner`)
     /// owns, one parcel per region. `held` is this game's own chunks.
     fn take_strays(
         &mut self,
         owner: &dyn Fn((i32, i32)) -> Option<RegionId>,
     ) -> Vec<(RegionId, Parcel)> {
+        self.follow_remote_owners(owner);
         let gateway_waiting: FxHashSet<u32> = self
             .end
             .arrivals
@@ -696,6 +1216,8 @@ impl Game<'_> {
             .as_ref()
             .map(|h| h.hub.guests.iter().filter_map(|g| g.vehicle).collect())
             .unwrap_or_default();
+        // The End fight's own dragon goes with the fight.
+        let fight_dragon = self.fight_dragon_id();
         let chunks = &self.world.chunks;
         let held = |c: (i32, i32)| chunks.contains_key(&c);
         let route = Strays {
@@ -721,6 +1243,9 @@ impl Game<'_> {
         });
         let orbs = take_from(&mut self.orbs, &route, |o| v3(&o.position));
         let projectiles = take_from(&mut self.creatures.projectiles, &route, |p| v3(&p.position));
+        // A pearl's ticket goes where the pearl goes: the game that takes it in places its own.
+        self.tickets
+            .retain_ender_pearls(|c| held(c) || owner(c).is_none());
         let falling = take_from(&mut self.falling, &route, |f| v3(&f.position));
         let armor_stands = take_from(&mut self.armor_stands, &route, |s| v3(&s.position));
         let cushions = take_from(&mut self.cushions, &route, |c| v3(&c.position));
@@ -739,6 +1264,16 @@ impl Game<'_> {
                 .and_then(|()| v3(&c.position))
         });
         let crystals = take_from(&mut self.crystals, &route, |c| v3(&c.position));
+        let mut places = Vec::new();
+        let dragons = self.dragon.extract_if(|d| {
+            if Some(d.id) == fight_dragon {
+                return false;
+            }
+            let place = route.of_block(d.position.x, d.position.z);
+            places.extend(place);
+            place.is_some()
+        });
+        let dragons: Vec<_> = places.into_iter().zip(dragons).collect();
         let breath_clouds = take_resident(&mut self.breath_clouds, &route, |b| a3(&b.at));
         let tridents = take_from(&mut self.tridents, &route, |t| v3(&t.position));
         let rockets = take_from(&mut self.rockets, &route, |r| v3(&r.position));
@@ -776,6 +1311,7 @@ impl Game<'_> {
         sort!(boats);
         sort!(carts);
         sort!(crystals);
+        sort!(dragons);
         sort!(breath_clouds);
         sort!(tridents);
         sort!(rockets);
@@ -827,7 +1363,39 @@ impl Game<'_> {
     /// What this game remembers of the parcel's entities, moved into it; references to entities that stay become
     /// UUIDs.
     fn pack_memory(&mut self, parcel: &mut Parcel) {
-        let ids = parcel.ids();
+        let mut ids = parcel.ids();
+        ids.extend(parcel.memory.off_level.iter().map(|(id, _)| *id));
+        // Save overlays keyed by kind and position travel once even when
+        // several rows share one. Leaving one here would let a later merge
+        // replace the receiver's current fields with those of the old game.
+        if !self.persist.anon.is_empty() {
+            let mut take = |kind: &'static str, at: Vec3| {
+                if let Some((_, raw)) = self
+                    .persist
+                    .anon
+                    .remove(&super::persist::anon_key(kind, at))
+                {
+                    parcel.memory.anon.push((kind, at, raw));
+                }
+            };
+            for c in &parcel.crystals {
+                take("minecraft:end_crystal", c.position);
+            }
+            for d in &parcel.dragons {
+                take("minecraft:ender_dragon", d.position);
+            }
+            for orb in &parcel.orbs {
+                take("minecraft:experience_orb", orb.position);
+            }
+            for p in &parcel.projectiles {
+                take(p.kind.id(), p.position);
+            }
+            for f in &parcel.falling {
+                if f.saved.is_none() {
+                    take("minecraft:falling_block", f.position);
+                }
+            }
+        }
         let going: FxHashSet<u32> = ids.iter().copied().collect();
         // References out of the parcel: by UUID from here on.
         for i in 0..parcel.mobs.len() {
@@ -859,6 +1427,9 @@ impl Game<'_> {
                     mob,
                     uuid: horizon_client::lan::playerdata::ints_uuid(uuid),
                 });
+            }
+            if let Some(replies) = self.regions.crossing.pets.get_mut(&self.dim) {
+                replies.remove(&mob);
             }
             self.regions.crossing.follow.remove(&mob);
             self.regions.crossing.targets.remove(&mob);
@@ -892,6 +1463,7 @@ impl Game<'_> {
             if let Some(s) = self.persist.passenger_slots.remove(&id) {
                 m.passenger_slots.push((id, s));
             }
+            (self.persist.stored_items).move_to(id, &mut m.stored_items);
             if self.persist.unsaved.remove(&id) {
                 m.unsaved.push(id);
             }
@@ -982,11 +1554,15 @@ impl Game<'_> {
             boats,
             carts,
             crystals,
+            dragons,
             breath_clouds,
             tridents,
             rockets,
             ominous_spawners,
             tnts,
+            paintings,
+            item_frames,
+            fangs,
             memory,
             far,
             dim: _,
@@ -995,6 +1571,8 @@ impl Game<'_> {
         self.mobs.extend(mobs);
         self.dropped.extend(dropped);
         self.orbs.extend(orbs);
+        // A pearl that crossed keeps its new chunk ticking here, or it would freeze before it can renew.
+        self.tickets.adopt_ender_pearls(&projectiles);
         self.creatures.projectiles.extend(projectiles);
         self.falling.extend(falling);
         self.armor_stands.extend(armor_stands);
@@ -1004,6 +1582,9 @@ impl Game<'_> {
         self.boats.extend(boats);
         self.carts.extend(carts);
         self.crystals.extend(crystals);
+        for d in dragons {
+            self.dragon.push(d);
+        }
         self.breath_clouds
             .append(&mut breath_clouds.into_iter().collect());
         self.tridents.extend(tridents);
@@ -1011,7 +1592,13 @@ impl Game<'_> {
         self.ominous_spawners
             .append(&mut ominous_spawners.into_iter().collect());
         self.tnts.extend(tnts);
+        self.paintings.extend(paintings);
+        self.item_frames.extend(item_frames);
+        self.fangs.list.append(&mut fangs.into_iter().collect());
         let Memory {
+            off_level,
+            anon,
+            mut stored_items,
             attachments,
             uuids,
             raw,
@@ -1031,6 +1618,13 @@ impl Game<'_> {
             mob_players,
             mob_state,
         } = memory;
+        self.persist.off_level.extend(off_level);
+        for (kind, at, tag) in anon {
+            self.persist
+                .anon
+                .entry(super::persist::anon_key(kind, at))
+                .or_insert((at, tag));
+        }
         self.entity_attachments.extend(attachments);
         if !general.is_empty() {
             for row in &mut general {
@@ -1045,6 +1639,7 @@ impl Game<'_> {
         }
         self.persist.raw.extend(raw);
         self.persist.passenger_slots.extend(passenger_slots);
+        self.persist.stored_items.crossed(&mut stored_items);
         self.persist.unsaved.extend(unsaved);
         self.persist.no_physics.extend(no_physics);
         self.persist.forced_meta.extend(forced_meta);
@@ -1138,7 +1733,8 @@ impl Game<'_> {
             .as_ref()
             .map_or(super::region_tasks::SERVER, |l| l.id);
         let tasks = std::sync::Arc::clone(&self.regions.tasks);
-        for parcel in tasks.take_parcels(id) {
+        let abandoned = self.regions.abandoned.clone();
+        for parcel in tasks.take_parcels(id, abandoned.as_deref()) {
             if parcel.dim.is_none_or(|d| d == dim) {
                 if mark_resave && parcel.saved < written {
                     self.regions.saves.resave = true;
@@ -1231,7 +1827,9 @@ impl Game<'_> {
                 "regions: {n} entities of {} handed to region {dest}",
                 self.dim.id()
             );
-            self.regions.tasks.parcel(dest, parcel);
+            self.regions
+                .tasks
+                .parcel(dest, parcel, self.regions.abandoned.as_deref());
         }
     }
 
@@ -1258,6 +1856,7 @@ impl Game<'_> {
             Some(Box::new(move |_| {
                 let _ = gone.send(None);
             })),
+            self.regions.abandoned.as_deref(),
         );
         rx
     }
@@ -1407,17 +2006,58 @@ impl Game<'_> {
     }
 
     /// `ThrownEnderpearl.onHit` for a thrower another game holds: their game takes them to `to` in this level.
-    pub(super) fn send_far_pearl(&mut self, uuid: u128, to: horizon_core::geometry::Vec3) {
+    pub(super) fn send_far_pearl(
+        &mut self,
+        uuid: u128,
+        to: horizon_core::geometry::Vec3,
+        on_cooldown: bool,
+    ) {
         let dim = self.dim;
-        self.regions
-            .tasks
-            .entity(uuid, move |w| w.take_far_pearl(uuid, dim, to), None);
+        self.regions.tasks.entity(
+            uuid,
+            move |w| w.take_far_pearl(uuid, dim, to, on_cooldown),
+            None,
+            self.regions.abandoned.as_deref(),
+        );
+    }
+
+    pub(super) fn send_far_pearl_hit(
+        &mut self,
+        uuid: u128,
+        to: Vec3,
+        on_cooldown: bool,
+        impact: super::native_projectiles::PearlImpact,
+    ) {
+        let dim = self.dim;
+        self.regions.tasks.entity(
+            uuid,
+            move |w| w.take_far_pearl_hit(uuid, dim, to, on_cooldown, Some(impact)),
+            None,
+            self.regions.abandoned.as_deref(),
+        );
     }
 
     /// The pearl of the player `uuid` this game holds landed at `to` in level `dim`, in another game: as
     /// `ThrownEnderpearl.onHit` does for an owner it can take, 5% an endermite where they stood (when monsters
     /// spawn), 5 damage, and the teleport, handed on when `to` is another game's ground.
-    fn take_far_pearl(&mut self, uuid: u128, dim: Dim, to: horizon_core::geometry::Vec3) {
+    fn take_far_pearl(
+        &mut self,
+        uuid: u128,
+        dim: Dim,
+        to: horizon_core::geometry::Vec3,
+        on_cooldown: bool,
+    ) {
+        self.take_far_pearl_hit(uuid, dim, to, on_cooldown, None);
+    }
+
+    fn take_far_pearl_hit(
+        &mut self,
+        uuid: u128,
+        dim: Dim,
+        mut to: Vec3,
+        on_cooldown: bool,
+        impact: Option<super::native_projectiles::PearlImpact>,
+    ) {
         use horizon_core::random::RandomSource;
         let Some(conn) = self
             .lan
@@ -1429,15 +2069,36 @@ impl Game<'_> {
         };
         let taken = self
             .as_guest(conn, |g| {
-                let Some(from) = g.player.as_ref().and_then(|pl| {
-                    horizon_client::projectiles::owner_can_take_pearl(
-                        !pl.health.dead_or_dying(),
-                        g.sleeping.is_some(),
-                    )
-                    .then_some(pl.position)
-                }) else {
+                let Some(from) = g.player.as_ref().map(|pl| pl.position) else {
                     return false;
                 };
+                let mut damage = 5.0;
+                if let Some(impact) = impact
+                    && let Some(owner) = g.native_acting_player().map(|p| p.entity())
+                {
+                    let before = g.dim;
+                    let (target, amount, cancel) =
+                        g.pearl_teleport_event(owner, impact, from, to, damage);
+                    if cancel
+                        || g.dim != before
+                        || g.native_acting_player().map(|p| p.entity()) != Some(owner)
+                        || g.player.as_ref().is_none_or(|p| p.position != from)
+                    {
+                        return false;
+                    }
+                    if target.iter().all(|v| v.is_finite()) {
+                        to = Vec3::new(target[0], target[1], target[2]);
+                    }
+                    damage = amount;
+                }
+                if !g.player.as_ref().is_some_and(|p| {
+                    horizon_client::projectiles::owner_can_take_pearl(
+                        !p.health.dead_or_dying(),
+                        g.sleeping.is_some(),
+                    )
+                }) {
+                    return false;
+                }
                 if g.world.random.next_float() < 0.05
                     && g.ui
                         .rules
@@ -1446,7 +2107,14 @@ impl Game<'_> {
                 {
                     g.spawn_mob_raw("minecraft:endermite", [from.x, from.y, from.z], false);
                 }
-                g.hurt_player_by("minecraft:ender_pearl", 5.0);
+                if on_cooldown {
+                    g.portals.player.cooldown = super::nether_portal::PLAYER_DELAY;
+                }
+                if damage >= 0.0 {
+                    g.hurt_player_by("minecraft:ender_pearl", damage);
+                }
+                // Vanilla moves first. Finish the handoff even on lethal damage
+                // so the player or their drops end up at the landing spot.
                 true
             })
             .unwrap_or(false);
@@ -1530,18 +2198,21 @@ impl Game<'_> {
                 "regions: player on connection {conn} goes through a portal to {}",
                 trip.target.id()
             );
-            self.regions.tasks.hand_off(super::region_tasks::HandOff {
-                kit,
-                from: dim,
-                arrival: super::region_tasks::Arrival {
-                    dim,
-                    position,
-                    rotation: None,
-                    keep_motion: false,
+            self.regions.tasks.hand_off(
+                super::region_tasks::HandOff {
+                    kit,
+                    from: dim,
+                    arrival: super::region_tasks::Arrival {
+                        dim,
+                        position,
+                        rotation: None,
+                        keep_motion: false,
+                    },
+                    trip: Some(trip),
+                    respawn: false,
                 },
-                trip: Some(trip),
-                respawn: false,
-            });
+                self.regions.abandoned.as_deref(),
+            );
         }
     }
 
@@ -1572,9 +2243,7 @@ impl Game<'_> {
         };
         for (dest, parcel) in parcels {
             log::debug!("regions: {} portal arrivals sent to {dest}", parcel.len());
-            self.regions
-                .tasks
-                .region(dest, move |w| w.give_arrivals(parcel));
+            self.regions.tasks.send_arrivals(dest, parcel);
         }
         if self.regions.link.is_some() {
             let waiting = self.arrivals_waiting_here() > 0;
@@ -1714,7 +2383,9 @@ impl Game<'_> {
                 parcel.memory.gateway_arrivals.len(),
                 self.dim.id()
             );
-            self.regions.tasks.parcel(dest, parcel);
+            self.regions
+                .tasks
+                .parcel(dest, parcel, self.regions.abandoned.as_deref());
         }
     }
 }
@@ -1729,4 +2400,32 @@ enum FarPoll {
 fn distance_sq(a: horizon_core::geometry::Vec3, b: [f64; 3]) -> f64 {
     let (dx, dy, dz) = (a.x - b[0], a.y - b[1], a.z - b[2]);
     dx * dx + dy * dy + dz * dz
+}
+
+#[test]
+fn pet_replies_survive_another_level_pass_and_region_absorption() {
+    let mut server = Crossing::default();
+    let mut region = Crossing::default();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (other_tx, other_rx) = std::sync::mpsc::channel();
+    server
+        .pets
+        .entry(Dim::Overworld)
+        .or_default()
+        .insert(611, rx);
+    region
+        .pets
+        .entry(Dim::Overworld)
+        .or_default()
+        .insert(612, other_rx);
+    server.absorb_pet_replies(&mut region);
+
+    // An empty Nether pass must not discard either Overworld receiver.
+    assert!(server.take_pet_replies(Dim::Nether).is_empty());
+    let pos = Vec3::new(4.5, 64.0, 5.5);
+    tx.send((13, pos)).unwrap();
+    other_tx.send((14, pos)).unwrap();
+    let replies = server.take_pet_replies(Dim::Overworld);
+    assert_eq!(replies[&611].try_recv().unwrap().0, 13);
+    assert_eq!(replies[&612].try_recv().unwrap().0, 14);
 }

@@ -68,21 +68,27 @@ fn split_screen_offers_it_only_with_its_pipelines() {
 /// Without an adapter that multisamples these formats (CI's runners) it returns early.
 #[test]
 fn coverage_resolves_hdr_depth_and_native_surfaces() {
-    let instance = crate::gfx::test_gpu::instance();
-    let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+    let Some(adapter) = crate::gfx::test_gpu::adapter() else {
         return;
     };
     let format = wgpu::TextureFormat::Rgba16Float;
     if !supported(&adapter, format) {
-        eprintln!("skipped: {:?} can't draw 4x MSAA", adapter.get_info());
+        crate::gfx::test_gpu::skip_or_fail(format_args!(
+            "{:?} can't draw 4x MSAA",
+            adapter.get_info()
+        ));
         return;
     }
-    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        required_features: adapter.features()
-            & wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES,
-        ..Default::default()
-    }))
-    .unwrap();
+    let Some((device, queue)) = crate::gfx::test_gpu::request_device(
+        &adapter,
+        &wgpu::DeviceDescriptor {
+            required_features: adapter.features()
+                & wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES,
+            ..Default::default()
+        },
+    ) else {
+        return;
+    };
     // The function as the native materials copy it (`native_material.rs`).
     let coverage = wgsl_prefix::section(
         wgsl_prefix::TERRAIN,
@@ -165,6 +171,7 @@ struct Color {
                     | wgpu::TextureUsages::COPY_SRC
                     | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
         };
         let color = texture(format);
@@ -294,6 +301,8 @@ struct Color {
                 .to_f32()
             })
         };
+        // One step of the target's half floats: a GPU may cut a colour down to one, as AMD's cards do.
+        let step = |light: f32| light / 1024.0;
         let mut geometric_edges = 0;
         for y in 0..height {
             for x in 0..8 {
@@ -302,7 +311,9 @@ struct Color {
                 if x < 4 {
                     let expected = [2.0, half, 8.0, 8.0][x as usize];
                     assert!(
-                        color[0..3].iter().all(|c| (c - expected).abs() < 1e-3),
+                        color[0..3]
+                            .iter()
+                            .all(|c| (c - expected).abs() <= step(expected)),
                         "column {x}: {color:?}, not {expected}"
                     );
                     assert_eq!(
@@ -316,7 +327,7 @@ struct Color {
                     // Geometry covering half the pixel or more (its colour at `half` or past
                     // it) owns its depth and light code, as the pixel centre would; less, the sky
                     // keeps them, so what draws after the resolve isn't hidden behind the edge.
-                    let geometry = color[0] >= half - 1e-3;
+                    let geometry = color[0] >= half - step(half);
                     kept_by[usize::from(geometry)] += 1;
                     assert_eq!(
                         (color[3], depth),
@@ -390,6 +401,7 @@ fn the_seed_keeps_the_depth_drawn_before_it() {
                 | wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         })
     };
     let (color, depth) = (texture(format), texture(wgpu::TextureFormat::Depth32Float));

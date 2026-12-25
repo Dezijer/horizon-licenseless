@@ -20,6 +20,36 @@ const COEFFICIENT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float
 /// The shader's bind group: `terrain.wgsl` holds groups 0 and 1.
 const GROUP: u32 = 2;
 
+/// Shared by the native pipelines and the resource pack's text programs (group 2).
+pub(super) fn stage_layouts(device: &wgpu::Device) -> [wgpu::BindGroupLayout; 4] {
+    [0, 1, 3, 4].map(|textures| {
+        let mut entries = vec![wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        }];
+        entries.extend((1..=textures).map(|binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        }));
+        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Improved transparency"),
+            entries: &entries,
+        })
+    })
+}
+
 /// `OitStage`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Stage {
@@ -150,6 +180,10 @@ struct Targets {
     /// drawn (a copy of the world's, plus the masks), and the clouds' own.
     terrain_depth: Option<Depth>,
     cloud_depth: Option<Depth>,
+    /// What the weather tests against in the transmittance and accumulate
+    /// stages: the world's depth after the cull, with the nearest depth where
+    /// the depth bounds stage kept no fragment (`execute_empty_pixels`).
+    weather_depth: Option<Depth>,
 }
 
 struct Depth {
@@ -168,6 +202,7 @@ impl Depth {
             format: wgpu::TextureFormat::Depth32Float,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         Self {
             view: texture.create_view(&Default::default()),
@@ -192,10 +227,13 @@ pub struct Extras<'a> {
     pub water_mask: Option<&'a dyn Fn(&mut wgpu::RenderPass<'_>)>,
     /// `CloudRenderer.renderOit`: draws the clouds with the pipeline given.
     pub clouds: Option<&'a dyn Fn(&mut wgpu::RenderPass<'_>, &wgpu::RenderPipeline)>,
-    /// "Features, World Border, Weather": draws what the entity, weather and
-    /// border shaders put after the opaque world, with `Oit::features`'s
-    /// pipelines of the stage.
+    /// "Features, World Border, Weather": draws what the entity and border
+    /// shaders put after the opaque world, with `Oit::features`'s pipelines of
+    /// the stage.
     pub features: Option<&'a dyn Fn(&mut wgpu::RenderPass<'_>, Stage)>,
+    /// The same pass's rain and snow, with `Oit::features().weather` of the
+    /// stage. Binds its own index buffer: the later stages draw it alone.
+    pub weather: Option<&'a dyn Fn(&mut wgpu::RenderPass<'_>, Stage)>,
 }
 
 /// Counts of the translucent "Features, World Border, Weather" draws in a frame,
@@ -210,7 +248,6 @@ pub(super) struct FeatureCounts {
     pub(super) item_quads: u32,
     pub(super) entity_quads: u32,
     pub(super) additive_quads: u32,
-    pub(super) weather_quads: u32,
     pub(super) lightning_bolts: bool,
     pub(super) world_border: bool,
 }
@@ -226,7 +263,6 @@ impl FeatureCounts {
             || self.item_quads > 0
             || self.entity_quads > 0
             || self.additive_quads > 0
-            || self.weather_quads > 0
             || self.lightning_bolts
             || self.world_border
     }
@@ -273,6 +309,7 @@ pub struct Oit {
     features: Features,
     clouds: [wgpu::RenderPipeline; 3],
     cull: wgpu::RenderPipeline,
+    empty: wgpu::RenderPipeline,
     composite: wgpu::RenderPipeline,
     targets: Option<Targets>,
     /// Its targets had no room (#13624): it is off (`improved_transparency_runs`) until the
@@ -329,50 +366,7 @@ impl Oit {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let entry = |binding: u32, ty| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty,
-            count: None,
-        };
-        let texture = |binding| {
-            entry(
-                binding,
-                wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-            )
-        };
-        let params = wgpu::BindGroupLayoutEntry {
-            binding: 0,
-            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Uniform,
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-            count: None,
-        };
-        let layout = |label, entries: &[wgpu::BindGroupLayoutEntry]| {
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some(label),
-                entries,
-            })
-        };
-        let layouts = [
-            layout("Improved transparency", &[params]),
-            layout("Improved transparency bounds", &[params, texture(1)]),
-            layout(
-                "Improved transparency coefficients",
-                &[params, texture(1), texture(2), texture(3)],
-            ),
-            layout(
-                "Improved transparency composite",
-                &[params, texture(1), texture(2), texture(3), texture(4)],
-            ),
-        ];
+        let layouts = stage_layouts(device);
         let pipeline_layout = |first: Option<&wgpu::BindGroupLayout>, group: usize| {
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("Improved transparency"),
@@ -418,7 +412,9 @@ impl Oit {
                     buffers,
                 },
                 primitive: wgpu::PrimitiveState {
-                    cull_mode: vertex.starts_with("vs_terrain").then_some(wgpu::Face::Back),
+                    cull_mode: (vertex.starts_with("vs_terrain")
+                        || vertex.starts_with("vs_section"))
+                    .then_some(wgpu::Face::Back),
                     ..Default::default()
                 },
                 depth_stencil,
@@ -436,57 +432,79 @@ impl Oit {
                 cache: None,
             })
         };
-        let terrain_pipeline = |label, vertex, fragment, stage| {
+        // Where flat page groups exist, the section draws read the arena page (`vs_section`).
+        let pulled_buffers = [None, buffers[1].clone()];
+        let terrain_pipeline = |label, vertex, fragment, stage: Stage| {
+            let layout = match flat {
+                Some(draw) => device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("Improved transparency pulled terrain"),
+                    bind_group_layouts: &[
+                        Some(terrain),
+                        Some(draw),
+                        Some(&layouts[stage as usize]),
+                    ],
+                    ..Default::default()
+                }),
+                None => pipeline_layout(Some(terrain), stage as usize),
+            };
             pipeline(
                 label,
-                &pipeline_layout(Some(terrain), stage as usize),
+                &layout,
                 vertex,
                 fragment,
-                buffers,
+                if flat.is_some() {
+                    &pulled_buffers[..]
+                } else {
+                    buffers
+                },
                 &stage_targets(stage),
                 depth(false),
             )
         };
+        let (alpha, color) = if flat.is_some() {
+            ("vs_section_oit_alpha", "vs_section")
+        } else {
+            ("vs_terrain_oit_alpha", "vs_terrain")
+        };
         let terrain_pipelines = [
             terrain_pipeline(
                 "OIT depth bounds",
-                "vs_terrain_oit_alpha",
+                alpha,
                 "fs_oit_bounds",
                 Stage::DepthBounds,
             ),
             terrain_pipeline(
                 "OIT transmittance",
-                "vs_terrain_oit_alpha",
+                alpha,
                 "fs_oit_transmittance",
                 Stage::Transmittance,
             ),
             terrain_pipeline(
                 "OIT accumulate",
-                "vs_terrain",
+                color,
                 "fs_oit_accumulate",
                 Stage::Accumulate,
             ),
         ];
-        // The same fragments over `vs_terrain_flat` / `vs_terrain_flat_oit_alpha`:
-        // one vertex buffer, and the draw table at group 1.
+        // The same fragments over `vs_section_flat` / `vs_section_flat_oit_alpha`:
+        // no vertex buffers, and the draw table at group 1.
         let flat_pipelines = flat.map(|draw| {
-            let flat_buffers = &buffers[..1];
             [
                 (
                     "OIT depth bounds (flat)",
-                    "vs_terrain_flat_oit_alpha",
+                    "vs_section_flat_oit_alpha",
                     "fs_oit_bounds",
                     Stage::DepthBounds,
                 ),
                 (
                     "OIT transmittance (flat)",
-                    "vs_terrain_flat_oit_alpha",
+                    "vs_section_flat_oit_alpha",
                     "fs_oit_transmittance",
                     Stage::Transmittance,
                 ),
                 (
                     "OIT accumulate (flat)",
-                    "vs_terrain_flat",
+                    "vs_section_flat",
                     "fs_oit_accumulate",
                     Stage::Accumulate,
                 ),
@@ -506,7 +524,7 @@ impl Oit {
                     &layout,
                     vertex,
                     fragment,
-                    flat_buffers,
+                    &[],
                     &stage_targets(stage),
                     depth(false),
                 )
@@ -524,6 +542,7 @@ impl Oit {
             )
         };
         let cull = screen("OIT cull depth bounds", "fs_oit_cull", 1, &[], depth(true));
+        let empty = screen("OIT empty pixels", "fs_oit_empty", 1, &[], depth(true));
         // `RenderPipelines.OIT_COMPOSITE`: premultiplied alpha over the world,
         // the nearest see-through depth written.
         let premultiplied = wgpu::BlendComponent {
@@ -568,12 +587,6 @@ impl Oit {
                 (super::entity_shader() + include_str!("../oit.wgsl") + &cloud_source).into(),
             ),
         });
-        let cloud_attributes = wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x2,2=>Uint32,3=>Unorm8x4,4=>Uint8x4,5=>Snorm8x4,6=>Float32x2];
-        let cloud_buffers = [Some(wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<super::Vertex>() as u64,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &cloud_attributes,
-        })];
         let cloud_pipeline = |label, vertex, fragment, stage: Stage| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
@@ -592,7 +605,7 @@ impl Oit {
                     module: &cloud_shader,
                     entry_point: Some(vertex),
                     compilation_options: Default::default(),
-                    buffers: &cloud_buffers,
+                    buffers: &crate::clouds::INSTANCES,
                 },
                 primitive: wgpu::PrimitiveState {
                     cull_mode: Some(wgpu::Face::Back),
@@ -651,6 +664,7 @@ impl Oit {
             features,
             clouds: cloud_pipelines,
             cull,
+            empty,
             composite,
             targets: None,
             no_room: false,
@@ -710,12 +724,12 @@ impl Oit {
         encoder: &mut wgpu::CommandEncoder,
         projection: &Mat4,
         pack_lightmap: bool,
-        wants: [bool; 2],
+        wants: [bool; 3],
     ) {
         let [p0, p1] = projection_terms(projection);
         let terms = [p0, p1, f32::from(u8::from(pack_lightmap)), 0.0];
         uploads.buffer(encoder, &self.uniform, 0, bytemuck::cast_slice(&terms));
-        let [mask, clouds] = wants;
+        let [mask, clouds, weather] = wants;
         let Some(t) = self.targets.as_mut() else {
             return;
         };
@@ -731,7 +745,13 @@ impl Oit {
         if clouds && t.cloud_depth.is_none() {
             t.cloud_depth = depth("OIT cloud depth");
         }
-        if (mask && t.terrain_depth.is_none()) || (clouds && t.cloud_depth.is_none()) {
+        if weather && t.weather_depth.is_none() {
+            t.weather_depth = depth("OIT weather depth");
+        }
+        if (mask && t.terrain_depth.is_none())
+            || (clouds && t.cloud_depth.is_none())
+            || (weather && t.weather_depth.is_none())
+        {
             self.no_room = true;
         }
     }
@@ -747,6 +767,7 @@ impl Oit {
                 format,
                 usage,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
         };
         let attachment =
@@ -787,6 +808,7 @@ impl Oit {
             ),
             terrain_depth: None,
             cloud_depth: None,
+            weather_depth: None,
             views,
         }
     }
@@ -794,7 +816,6 @@ impl Oit {
     /// `LevelRenderer.executeOit` stages 1–3 (`DepthBounds`, depth-only cull,
     /// `Transmittance`, `Accumulate`). The caller then opens the world pass
     /// (coalesced with `World after OIT`) and calls [`Self::draw_composite`].
-    #[allow(clippy::too_many_arguments)]
     pub fn run_stages(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -829,7 +850,8 @@ impl Oit {
         };
         let water_mask = extras.water_mask.zip(t.terrain_depth.as_ref());
         let cloud_depth = extras.clouds.zip(t.cloud_depth.as_ref());
-        let has_world_pass = has_terrain || extras.features.is_some();
+        let has_features = extras.features.is_some() || extras.weather.is_some();
+        let has_world_pass = has_terrain || has_features;
         if has_terrain && let Some((mask, _)) = water_mask {
             self.execute_water_mask(encoder, t, color, depth, mask, timing.as_deref_mut());
         }
@@ -838,10 +860,22 @@ impl Oit {
         } else {
             depth
         };
-        let features_mode = features_pass(
-            extras.features.is_some(),
-            has_terrain && water_mask.is_some(),
-        );
+        let features_mode = features_pass(has_features, has_terrain && water_mask.is_some());
+        // Rain and snow cover the screen many layers deep, but only a few percent of their
+        // texels are kept: the later stages draw them against `weather_depth`, so the pixels
+        // where the bounds stage kept nothing fail the depth test before any shading. Exact:
+        // the weather's stages all discard the same fragments (alpha under 0.1).
+        let weather_depth = extras.weather.and(t.weather_depth.as_ref());
+        let draw_features = |pass: &mut wgpu::RenderPass<'_>, stage: Stage| {
+            if let Some(features) = extras.features {
+                features(pass, stage);
+            }
+            if let Some(weather) = extras.weather
+                && (stage == Stage::DepthBounds || weather_depth.is_none())
+            {
+                weather(pass, stage);
+            }
+        };
         let [c0, c1] = &t.views.coefficients;
         let bounds_clear = [attachment(
             &t.views.bounds,
@@ -911,20 +945,16 @@ impl Oit {
                     if has_terrain {
                         draw(&mut pass, stage);
                     }
-                    if features_mode == FeaturesPass::Coalesced
-                        && let Some(features) = extras.features
-                    {
+                    if features_mode == FeaturesPass::Coalesced {
                         if has_terrain {
                             pass.split(timing.as_deref_mut(), "OIT features");
                         }
                         pass.stage(timing.as_deref_mut(), "OIT features");
                         pass.set_bind_group(GROUP, group, &[]);
-                        features(&mut pass, stage);
+                        draw_features(&mut pass, stage);
                     }
                 }
-                if features_mode == FeaturesPass::Separate
-                    && let Some(features) = extras.features
-                {
+                if features_mode == FeaturesPass::Separate {
                     // Over the world's own depth, even where a water mask patched
                     // the terrain's: the masks only hide water.
                     let targets = if has_terrain { loaded } else { cleared };
@@ -938,10 +968,33 @@ impl Oit {
                         ..Default::default()
                     });
                     pass.set_bind_group(GROUP, group, &[]);
-                    features(&mut pass, stage);
+                    draw_features(&mut pass, stage);
                 }
                 if stage == Stage::DepthBounds && needs_cull {
                     self.execute_depth_bounds_cull(encoder, t, depth, timing.as_deref_mut());
+                }
+                if let Some(weather_depth) = weather_depth {
+                    if stage == Stage::DepthBounds {
+                        self.execute_empty_pixels(
+                            encoder,
+                            t,
+                            depth,
+                            weather_depth,
+                            timing.as_deref_mut(),
+                        );
+                    } else if let Some(weather) = extras.weather {
+                        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some(label),
+                            timestamp_writes: timing
+                                .as_deref_mut()
+                                .and_then(|t| t.writes("OIT weather")),
+                            color_attachments: loaded,
+                            depth_stencil_attachment: read_only(&weather_depth.view),
+                            ..Default::default()
+                        });
+                        pass.set_bind_group(GROUP, group, &[]);
+                        weather(&mut pass, stage);
+                    }
                 }
             }
             if let Some((clouds, cloud_depth)) = cloud_depth {
@@ -979,7 +1032,6 @@ impl Oit {
     /// `CloudRenderer.renderOit` for one stage. The bounds stage first copies
     /// the world's depth (after the cull) and draws into it, so the later
     /// stages, which only read it, keep each pixel's nearest cloud face.
-    #[allow(clippy::too_many_arguments)]
     fn render_clouds(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -1065,6 +1117,40 @@ impl Oit {
             ..Default::default()
         });
         mask(&mut pass);
+    }
+
+    /// `weather_depth` for the later stages: the world's depth (after the cull), and the
+    /// nearest depth where the depth bounds stage kept no see-through fragment.
+    fn execute_empty_pixels(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        t: &Targets,
+        depth: &wgpu::TextureView,
+        weather_depth: &Depth,
+        timing: Option<&mut super::pack_timing::PassTiming>,
+    ) {
+        encoder.copy_texture_to_texture(
+            depth.texture().as_image_copy(),
+            weather_depth.texture.as_image_copy(),
+            extent(t.size),
+        );
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("OIT empty pixels"),
+            timestamp_writes: timing.and_then(|t| t.writes("OIT empty pixels")),
+            color_attachments: &[],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &weather_depth.view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
+        pass.set_pipeline(&self.empty);
+        pass.set_bind_group(GROUP, &t.sampled, &[]);
+        pass.draw(0..3, 0..1);
     }
 
     /// `LevelRenderer.executeDepthBoundsCull`: where the nearest fully opaque
@@ -1199,11 +1285,13 @@ mod tests {
                 &(crate::gfx::terrain_shader() + include_str!("../oit.wgsl") + &world),
                 &[
                     "vs_terrain_oit_alpha",
-                    "vs_terrain_flat_oit_alpha",
+                    "vs_section_oit_alpha",
+                    "vs_section_flat_oit_alpha",
                     "fs_oit_bounds",
                     "fs_oit_transmittance",
                     "fs_oit_accumulate",
                     "fs_oit_cull",
+                    "fs_oit_empty",
                     "fs_oit_composite",
                 ],
             );
@@ -1317,10 +1405,6 @@ mod tests {
             },
             FeatureCounts {
                 additive_quads: 1,
-                ..Default::default()
-            },
-            FeatureCounts {
-                weather_quads: 1,
                 ..Default::default()
             },
             FeatureCounts {

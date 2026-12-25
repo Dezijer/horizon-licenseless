@@ -13,16 +13,19 @@ import net.minecraft.world.item.ItemStack;
  * Original oracle: for each case line (entity id, saved NBT, equipment), loads the entity on a
  * detached ServerLevel, equips it and runs LivingEntity.collectEquipmentChanges, then prints the
  * attribute values and bases asked for and the saved `attributes` list, as exact double bits.
+ * A bee case instead prints the saved bee and anger numbers after the load, at the case's game time.
+ * An effect case gives, reloads and removes status effects after the equipment pass.
  */
 public final class VanillaMobAttributeNbtOracle {
     static final class Level extends ServerLevel {
-        Level() { super(null, null, null, null, null, null, false, 0L, java.util.List.of(), false); }
+        Level() { super(null, null, null, null, null, null, java.util.List.of(), false); }
         net.minecraft.server.MinecraftServer fake;
         @Override public net.minecraft.server.MinecraftServer getServer() { return fake; }
         net.minecraft.core.RegistryAccess registries;
         @Override public net.minecraft.core.RegistryAccess registryAccess() { return registries; }
         @Override public net.minecraft.world.Difficulty getDifficulty() { return net.minecraft.world.Difficulty.NORMAL; }
-        @Override public long getGameTime() { return 0L; }
+        long gameTime;
+        @Override public long getGameTime() { return gameTime; }
         int next = 1;
         @Override public int getNextEntityId() { return next++; }
         @Override public net.minecraft.world.flag.FeatureFlagSet enabledFeatures() { return net.minecraft.world.flag.FeatureFlags.REGISTRY.allFlags(); }
@@ -90,6 +93,7 @@ public final class VanillaMobAttributeNbtOracle {
                 var c = gson.fromJson(line, com.google.gson.JsonObject.class);
                 var sb = new StringBuilder(c.get("name").getAsString());
                 try {
+                    level.gameTime = c.has("game_time") ? c.get("game_time").getAsLong() : 0L;
                     var type = BuiltInRegistries.ENTITY_TYPE.get(net.minecraft.resources.Identifier.parse(c.get("entity").getAsString())).get().value();
                     Entity e = type.create(level, EntitySpawnReason.LOAD);
                     var nbt = net.minecraft.nbt.TagParser.parseCompoundFully(c.get("snbt").getAsString());
@@ -108,6 +112,21 @@ public final class VanillaMobAttributeNbtOracle {
                     }
                     if (changed != null) for (var en : changed.entrySet()) last.put(en.getKey(), en.getValue().copy());
                     if (!c.getAsJsonObject("then").isEmpty()) collect.invoke(living, last);
+                    // Status effects given, removed, or kept through a save and a load.
+                    if (c.has("effects")) for (var step : c.getAsJsonArray("effects")) {
+                        var s = step.getAsJsonObject();
+                        if (s.get("op").getAsString().equals("reload")) {
+                            var kept = net.minecraft.world.level.storage.TagValueOutput.createWithContext(net.minecraft.util.ProblemReporter.DISCARDING, level.registryAccess());
+                            e.saveWithoutId(kept);
+                            e = type.create(level, EntitySpawnReason.LOAD);
+                            e.load(net.minecraft.world.level.storage.TagValueInput.create(net.minecraft.util.ProblemReporter.DISCARDING, level.registryAccess(), kept.buildResult()));
+                            living = (LivingEntity) e;
+                            continue;
+                        }
+                        var effect = BuiltInRegistries.MOB_EFFECT.get(net.minecraft.resources.Identifier.parse(s.get("id").getAsString())).get();
+                        if (s.get("op").getAsString().equals("remove")) living.removeEffect(effect);
+                        else living.addEffect(new net.minecraft.world.effect.MobEffectInstance(effect, s.get("duration").getAsInt(), s.get("amplifier").getAsInt()));
+                    }
                     var map = living.getAttributes();
                     for (var name : c.getAsJsonArray("read")) {
                         var holder = attrs.get(net.minecraft.resources.Identifier.parse(name.getAsString())).get();
@@ -116,19 +135,29 @@ public final class VanillaMobAttributeNbtOracle {
                     }
                     var output = net.minecraft.world.level.storage.TagValueOutput.createWithContext(net.minecraft.util.ProblemReporter.DISCARDING, level.registryAccess());
                     e.saveWithoutId(output);
-                    var list = output.buildResult().getListOrEmpty("attributes");
-                    var rows = new java.util.TreeMap<String, String>();
-                    for (int i = 0; i < list.size(); i++) {
-                        var a = list.getCompoundOrEmpty(i);
-                        var row = new StringBuilder("base ").append(bits(a.getDoubleOr("base", 0.0)));
-                        var mods = a.getListOrEmpty("modifiers");
-                        for (int j = 0; j < mods.size(); j++) {
-                            var m = mods.getCompoundOrEmpty(j);
-                            row.append(" mod ").append(m.getStringOr("id", "?")).append(' ').append(bits(m.getDoubleOr("amount", 0.0))).append(' ').append(m.getStringOr("operation", "?"));
+                    var savedTag = output.buildResult();
+                    if ("minecraft:bee".equals(c.get("entity").getAsString())) {
+                        sb.append("\tbee HasNectar ").append(savedTag.getByteOr("HasNectar", (byte) 0));
+                        sb.append("\tbee HasStung ").append(savedTag.getByteOr("HasStung", (byte) 0));
+                        sb.append("\tbee TicksSincePollination ").append(savedTag.getIntOr("TicksSincePollination", 0));
+                        sb.append("\tbee CannotEnterHiveTicks ").append(savedTag.getIntOr("CannotEnterHiveTicks", 0));
+                        sb.append("\tbee CropsGrownSincePollination ").append(savedTag.getIntOr("CropsGrownSincePollination", 0));
+                        sb.append("\tbee anger_end_time ").append(savedTag.getLongOr("anger_end_time", 0L));
+                    } else {
+                        var list = savedTag.getListOrEmpty("attributes");
+                        var rows = new java.util.TreeMap<String, String>();
+                        for (int i = 0; i < list.size(); i++) {
+                            var a = list.getCompoundOrEmpty(i);
+                            var row = new StringBuilder("base ").append(bits(a.getDoubleOr("base", 0.0)));
+                            var mods = a.getListOrEmpty("modifiers");
+                            for (int j = 0; j < mods.size(); j++) {
+                                var m = mods.getCompoundOrEmpty(j);
+                                row.append(" mod ").append(m.getStringOr("id", "?")).append(' ').append(bits(m.getDoubleOr("amount", 0.0))).append(' ').append(m.getStringOr("operation", "?"));
+                            }
+                            rows.put(a.getStringOr("id", "?"), row.toString());
                         }
-                        rows.put(a.getStringOr("id", "?"), row.toString());
+                        rows.forEach((id, row) -> sb.append("\tsaved ").append(id).append(' ').append(row));
                     }
-                    rows.forEach((id, row) -> sb.append("\tsaved ").append(id).append(' ').append(row));
                 } catch (Throwable t) {
                     var cause = t instanceof java.lang.reflect.InvocationTargetException ? t.getCause() : t;
                     sb.append("\tFAIL ").append(cause);

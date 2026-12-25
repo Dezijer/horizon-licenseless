@@ -7,8 +7,6 @@ use horizon_optifine::better_grass::Mode as BetterGrassMode;
 use std::{collections::VecDeque, fs, path::Path};
 
 pub const FILE: &str = "horizon-extras.txt";
-/// The name the options screen uses while the sort key waits for a key.
-pub const SORT_KEY: &str = "horizon.sort";
 /// The name the options screen uses while the shader pack toggle key waits for a key.
 pub const SHADER_PACK_KEY: &str = "horizon.shader_pack";
 /// The 3D skin layers line, here and in the `options.txt` that held it first.
@@ -19,10 +17,71 @@ const EMOTE_KEY: &str = "emoteKey";
 const FULLBRIGHT_KEY: &str = "fullbrightKey";
 const BETTER_GRASS_KEY: &str = "betterGrass";
 const OLD_EMOTE_LINE: &str = "key_key.emote";
+const OLD_BETTER_GRASS_LINE: &str = "horizonBetterGrass";
 
 /// The minimap's sizes in GUI pixels, and its zooms in blocks per pixel.
 pub const MINIMAP_SIZES: [(u8, &str); 3] = [(64, "Small"), (96, "Medium"), (128, "Large")];
 pub const MINIMAP_ZOOMS: [f32; 4] = [0.5, 1.0, 2.0, 4.0];
+
+/// Idle animation mode for the 3D "Rust Edition" banner (`titleBannerMode`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TitleBannerMode {
+    #[default]
+    Off,
+    Tilt,
+    Rust,
+    Both,
+}
+
+impl TitleBannerMode {
+    pub const ALL: [Self; 4] = [Self::Off, Self::Tilt, Self::Rust, Self::Both];
+
+    pub const fn tilt(self) -> bool {
+        matches!(self, Self::Tilt | Self::Both)
+    }
+
+    pub const fn oxidation(self) -> bool {
+        matches!(self, Self::Rust | Self::Both)
+    }
+
+    pub const fn active(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Tilt => "tilt",
+            Self::Rust => "rust",
+            Self::Both => "both",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "off" => Some(Self::Off),
+            "tilt" | "parallax" => Some(Self::Tilt),
+            "rust" | "oxidation" => Some(Self::Rust),
+            "both" => Some(Self::Both),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> String {
+        match self {
+            Self::Off => crate::lang::get_or("Off", "Off"),
+            Self::Tilt => crate::lang::get_or("horizon.extras.title_banner_mode.tilt", "Tilt"),
+            Self::Rust => crate::lang::get_or("horizon.extras.title_banner_mode.rust", "Rust"),
+            Self::Both => crate::lang::get_or("horizon.extras.title_banner_mode.both", "Both"),
+        }
+    }
+
+    pub fn step(self, back: bool) -> Self {
+        let i = Self::ALL.iter().position(|&m| m == self).unwrap_or(0);
+        let len = Self::ALL.len();
+        Self::ALL[(i + if back { len - 1 } else { 1 }) % len]
+    }
+}
 
 /// A screen corner for an overlay.
 pub use mod_api::client::extras::Corner;
@@ -87,10 +146,9 @@ pub struct Extras {
     pub spyglass_polar_look: bool,
     /// Far terrain a zoom magnifies is planned finer, so a spyglass does not
     /// show the coarse cells it was given for an unzoomed screen
-    /// (`lod::Aim`). Costs far tiles while the zoom is held and gives them
+    /// (`lod::ZoomAim`). Costs far tiles while the zoom is held and gives them
     /// back after, and does nothing at all unless far terrain is on
-    /// (`lodDistance`) and the view is actually zoomed. Off by default until
-    /// a measurement shows the extra tiles land while the zoom is still held.
+    /// (`lodDistance`) and the view is actually zoomed. On by default.
     pub lod_zoom_detail: bool,
     /// The FPS counter and keystrokes extras are official mods now: their
     /// old settings stay here, kept as they were.
@@ -125,14 +183,6 @@ pub struct Extras {
     pub skip_modded_splashes_if_vanilla_modified: bool,
     /// No particles from breaking or mining a block (other particles stay).
     pub hide_block_particles: bool,
-    /// Mouse Tweaks-style drags in the inventory and storage containers.
-    pub mouse_tweaks: bool,
-    /// With them, the wheel over a slot moves its items one at a time.
-    pub mouse_tweaks_wheel: bool,
-    /// Sort buttons on the inventory and chest-like containers.
-    pub sort: bool,
-    /// A vanilla key name: sorts the part under the cursor.
-    pub sort_key: String,
     /// A vanilla key name (`key.keyboard.k` by default): turns the picked shader pack off, or
     /// restores the remembered one (`last_shader_pack`).
     pub shader_pack_key: String,
@@ -171,10 +221,10 @@ pub struct Extras {
     /// The wheel over a cycle button in the settings changes it (`CycleButton.mouseScrolled`,
     /// on by default as vanilla); off, the wheel only scrolls the list.
     pub wheel_cycles_settings: bool,
-    /// After a minute idle on the title screen, the 3D `"RUST EDITION"` banner smoothly tilts
-    /// toward the cursor (`titleBannerParallax`). Off by default: vanilla's title banner is
-    /// static.
-    pub title_banner_parallax: bool,
+    /// After a minute idle on the title screen, the 3D "Rust Edition" banner tilts toward the
+    /// cursor and/or weathers with rust (`titleBannerMode`). Off by default: vanilla's title
+    /// banner stays static clean stone.
+    pub title_banner_mode: TitleBannerMode,
     /// The built-in music tracks the Music page turned off (sound ids): they
     /// leave every pool they play in (`musicOff`, empty by default: vanilla's
     /// random selection).
@@ -209,7 +259,7 @@ impl Default for Extras {
             zoom_smooth: true,
             zoom_sensitivity: true,
             spyglass_polar_look: false,
-            lod_zoom_detail: false,
+            lod_zoom_detail: true,
             fps: false,
             fps_corner: Corner::TopLeft,
             fps_lows: false,
@@ -227,10 +277,6 @@ impl Default for Extras {
             ui_sound_reserve: false,
             skip_modded_splashes_if_vanilla_modified: true,
             hide_block_particles: false,
-            mouse_tweaks: false,
-            mouse_tweaks_wheel: true,
-            sort: false,
-            sort_key: "key.keyboard.unknown".into(),
             shader_pack_key: "key.keyboard.k".into(),
             last_shader_pack: String::new(),
             emote_key: crate::keybinds::KeyBinds::default_of("key.emote").into(),
@@ -245,7 +291,7 @@ impl Default for Extras {
             splitscreen_three: 0,
             splitscreen_names: true,
             wheel_cycles_settings: false,
-            title_banner_parallax: false,
+            title_banner_mode: TitleBannerMode::Off,
             music_off: Vec::new(),
             music_page: false,
             three_d_skin_layers: false,
@@ -398,10 +444,6 @@ impl Extras {
                         flag(e.skip_modded_splashes_if_vanilla_modified)
                 }
                 "hideBlockParticles" => e.hide_block_particles = flag(e.hide_block_particles),
-                "mouseTweaks" => e.mouse_tweaks = flag(e.mouse_tweaks),
-                "mouseTweaksWheel" => e.mouse_tweaks_wheel = flag(e.mouse_tweaks_wheel),
-                "sort" => e.sort = flag(e.sort),
-                "sortKey" if value.starts_with("key.") => e.sort_key = value.to_owned(),
                 "shaderPackKey" if value.starts_with("key.") => {
                     e.shader_pack_key = value.to_owned();
                 }
@@ -422,7 +464,18 @@ impl Extras {
                 "wheelCyclesListSettings" => {
                     e.wheel_cycles_settings = flag(e.wheel_cycles_settings)
                 }
-                "titleBannerParallax" => e.title_banner_parallax = flag(e.title_banner_parallax),
+                "titleBannerMode" => {
+                    if let Some(mode) = TitleBannerMode::parse(value) {
+                        e.title_banner_mode = mode;
+                    }
+                }
+                "titleBannerParallax" => {
+                    e.title_banner_mode = if flag(e.title_banner_mode.tilt()) {
+                        TitleBannerMode::Tilt
+                    } else {
+                        TitleBannerMode::Off
+                    };
+                }
                 "musicOff" => {
                     e.music_off = value
                         .split(',')
@@ -445,7 +498,7 @@ impl Extras {
     }
     pub fn serialize(&self) -> String {
         let mut text = format!(
-            "packBrowser:{}\n{}:{}\nfullbright:{}\ndynamicLights:{}\nzoom:{}\nzoomKey:{}\nzoomLevel:{}\nzoomSmooth:{}\nzoomSensitivity:{}\nlodZoomDetail:{}\nfps:{}\nfpsCorner:{}\nfpsLows:{}\nkeystrokes:{}\nkeystrokesCorner:{}\nkeystrokesCps:{}\nmovedToMods:{}\nminimap:{}\nminimapCorner:{}\nminimapSize:{}\nminimapShape:{}\nminimapZoom:{}\nminimapRotate:{}\nautoReconnect:{}\nuiSoundReserve:{}\nskipModdedSplashesIfVanillaModified:{}\nhideBlockParticles:{}\nmouseTweaks:{}\nmouseTweaksWheel:{}\nsort:{}\nsortKey:{}\nchatAnimation:{}\nchatIndicator:{}\n{}:{}\nagentControl:{}\nreproKeys:{}\nsplitscreen:{}\nsplitscreenTwo:{}\nsplitscreenThree:{}\nsplitscreenNames:{}\nwheelCyclesListSettings:{}\nmusicOff:{}\nmusicPage:{}\n{}:{}\nspyglassPolarLook:{}\nmacosShiftHotbarScrollFix:{}\ntitleBannerParallax:{}\n",
+            "packBrowser:{}\n{}:{}\nfullbright:{}\ndynamicLights:{}\nzoom:{}\nzoomKey:{}\nzoomLevel:{}\nzoomSmooth:{}\nzoomSensitivity:{}\nlodZoomDetail:{}\nfps:{}\nfpsCorner:{}\nfpsLows:{}\nkeystrokes:{}\nkeystrokesCorner:{}\nkeystrokesCps:{}\nmovedToMods:{}\nminimap:{}\nminimapCorner:{}\nminimapSize:{}\nminimapShape:{}\nminimapZoom:{}\nminimapRotate:{}\nautoReconnect:{}\nuiSoundReserve:{}\nskipModdedSplashesIfVanillaModified:{}\nhideBlockParticles:{}\nchatAnimation:{}\nchatIndicator:{}\n{}:{}\nagentControl:{}\nreproKeys:{}\nsplitscreen:{}\nsplitscreenTwo:{}\nsplitscreenThree:{}\nsplitscreenNames:{}\nwheelCyclesListSettings:{}\nmusicOff:{}\nmusicPage:{}\n{}:{}\nspyglassPolarLook:{}\nmacosShiftHotbarScrollFix:{}\ntitleBannerMode:{}\n",
             bool_text(self.pack_browser),
             BETTER_GRASS_KEY,
             match self.better_grass {
@@ -483,10 +536,6 @@ impl Extras {
             bool_text(self.ui_sound_reserve),
             bool_text(self.skip_modded_splashes_if_vanilla_modified),
             bool_text(self.hide_block_particles),
-            bool_text(self.mouse_tweaks),
-            bool_text(self.mouse_tweaks_wheel),
-            bool_text(self.sort),
-            self.sort_key,
             bool_text(self.chat_animation),
             bool_text(self.chat_indicator),
             horizon_core::no_ai::KEY,
@@ -504,7 +553,7 @@ impl Extras {
             bool_text(self.three_d_skin_layers),
             bool_text(self.spyglass_polar_look),
             bool_text(self.macos_shift_hotbar_scroll_fix),
-            bool_text(self.title_banner_parallax),
+            self.title_banner_mode.key(),
         );
         text.push_str(&format!("{EMOTE_KEY}:{}\n", self.emote_key));
         text.push_str(&format!("{FULLBRIGHT_KEY}:{}\n", self.fullbright_key));
@@ -541,7 +590,7 @@ impl Extras {
             self.emote_key = value.to_owned();
         }
         if line(own, BETTER_GRASS_KEY).is_none()
-            && let Some(value) = line(options_txt, "horizonBetterGrass")
+            && let Some(value) = line(options_txt, OLD_BETTER_GRASS_LINE)
         {
             let value = value.trim();
             let value = value
@@ -556,11 +605,16 @@ impl Extras {
             };
         }
     }
-    /// Binds the extra key `name` (`SORT_KEY`, `SHADER_PACK_KEY`); false for
+    /// Whether `options.txt` has a line [`Self::read_old_options`] reads: saving the options drops it.
+    pub fn in_old_options(options_txt: &str) -> bool {
+        const OLD: [&str; 3] = [SKIN_LAYERS_KEY, OLD_EMOTE_LINE, OLD_BETTER_GRASS_LINE];
+        let mut lines = options_txt.lines().filter_map(|l| l.split_once(':'));
+        lines.any(|(key, _)| OLD.contains(&key.trim()))
+    }
+    /// Binds an extra key `name` (`SHADER_PACK_KEY`, `HUD_EDITOR_KEY`); false for
     /// another name (a vanilla mapping).
     pub fn set_key(&mut self, name: &str, value: String) -> bool {
         match name {
-            SORT_KEY => self.sort_key = value,
             SHADER_PACK_KEY => self.shader_pack_key = value,
             crate::pvp::HUD_EDITOR_KEY => self.pvp.editor_key = value,
             _ => return false,
@@ -577,7 +631,7 @@ impl Extras {
         if *self == Self::default() && stores_default && !path.exists() {
             return Ok(());
         }
-        fs::write(path, text)
+        horizon_core::settings_file::write(&path, &text)
     }
 }
 
@@ -693,6 +747,8 @@ pub enum Item {
     /// A spyglass look keeps its sideways screen speed near the poles
     /// (`spyglass_polar_look::yaw_scale`).
     SpyglassPolarLook,
+    /// Plans finer far-terrain (LOD) tiles inside an active zoom cone.
+    LodZoomDetail,
     Fullbright,
     DynamicLights,
     HideBlockParticles,
@@ -700,10 +756,6 @@ pub enum Item {
     UiSoundReserve,
     /// The Music... page on Music & Sounds (`Music page`).
     MusicPage,
-    MouseTweaks,
-    MouseTweaksWheel,
-    Sort,
-    SortKey,
     ShaderPackKey,
     /// A new chat line slides in and fades in (`Chat::layout`).
     ChatAnimation,
@@ -719,30 +771,30 @@ pub enum Item {
     WheelCyclesSettings,
     /// The Select Resource Packs screen's Add button (Modrinth).
     PackBrowser,
-    /// After a minute idle on the title screen, the 3D banner tilts toward the cursor.
-    TitleBannerParallax,
+    /// Idle behaviour for the 3D title banner (`Off`, `Tilt`, `Rust`, `Both`).
+    TitleBannerMode,
     /// On the PvP & HUD page (`pvp::rows`).
     Pvp(crate::pvp::Opt),
 }
 /// The Extras page: headers (language keys) and items.
 pub fn rows() -> Vec<Result<Item, &'static str>> {
-    use Item::*;
     // Fullbright, Dynamic lights and Hide block-break particles change the picture: they
     // are on the graphics screen's Quality page (`graphics_ui::rows`), not here. The Cosmetics
     // group comes last, from the cosmetics' own section (`pages::Place::Extras`) while they are
     // offered.
-    vec![
+    rows_for(crate::pack_browser::available())
+}
+
+/// [`rows`] parameterized by whether a pack browser provider is registered.
+pub(crate) fn rows_for(pack_browser_available: bool) -> Vec<Result<Item, &'static str>> {
+    use Item::*;
+    let mut out = vec![
         Err("horizon.extras.header.look"),
         Ok(SpyglassPolarLook),
         // The own name tag's row (horizon-name-tag, a section: `horizon_hooks::pages`).
         Err("horizon.extras.header.third_person"),
         Err("horizon.pages.shader_packs"),
         Ok(ShaderPackKey),
-        Err("horizon.extras.header.inventory"),
-        Ok(MouseTweaks),
-        Ok(MouseTweaksWheel),
-        Ok(Sort),
-        Ok(SortKey),
         Err("horizon.extras.header.chat"),
         Ok(ChatAnimation),
         Ok(ChatIndicator),
@@ -755,25 +807,25 @@ pub fn rows() -> Vec<Result<Item, &'static str>> {
         Ok(MusicPage),
         Err("horizon.extras.header.menus"),
         Ok(WheelCyclesSettings),
-        Ok(PackBrowser),
-        Ok(TitleBannerParallax),
-    ]
+    ];
+    if pack_browser_available {
+        out.push(Ok(PackBrowser));
+    }
+    out.push(Ok(TitleBannerMode));
+    out
 }
 impl Item {
     /// The language key of the caption (`horizon.*`, assets/horizon/lang).
     pub fn caption_key(self) -> &'static str {
         match self {
             Item::SpyglassPolarLook => "horizon.extras.spyglass_polar_look",
+            Item::LodZoomDetail => "horizon.extras.lod_zoom_detail",
             Item::Fullbright => "horizon.extras.fullbright",
             Item::DynamicLights => "horizon.extras.dynamic_lights",
             Item::HideBlockParticles => "horizon.extras.hide_block_particles",
             Item::AutoReconnect => "horizon.extras.auto_reconnect",
             Item::UiSoundReserve => "horizon.extras.ui_sound_reserve",
             Item::MusicPage => "horizon.extras.music_page",
-            Item::MouseTweaks => "horizon.extras.mouse_tweaks",
-            Item::MouseTweaksWheel => "horizon.extras.mouse_tweaks_wheel",
-            Item::Sort => "horizon.extras.sort",
-            Item::SortKey => "horizon.extras.sort_key",
             Item::ShaderPackKey => "horizon.extras.shader_pack_key",
             Item::NoAi => "horizon.extras.no_ai",
             Item::AgentControl => "horizon.extras.agent_control",
@@ -783,7 +835,7 @@ impl Item {
             Item::ChatIndicator => "horizon.extras.chat_indicator",
             Item::WheelCyclesSettings => "horizon.extras.wheel_cycles_settings",
             Item::PackBrowser => "horizon.extras.pack_browser",
-            Item::TitleBannerParallax => "horizon.extras.title_banner_parallax",
+            Item::TitleBannerMode => "horizon.extras.title_banner_mode",
             Item::Pvp(o) => o.caption_key(),
         }
     }
@@ -791,16 +843,13 @@ impl Item {
     pub fn description_key(self) -> &'static str {
         match self {
             Item::SpyglassPolarLook => "horizon.extras.spyglass_polar_look.tooltip",
+            Item::LodZoomDetail => "horizon.extras.lod_zoom_detail.tooltip",
             Item::Fullbright => "horizon.extras.fullbright.tooltip",
             Item::DynamicLights => "horizon.extras.dynamic_lights.tooltip",
             Item::HideBlockParticles => "horizon.extras.hide_block_particles.tooltip",
             Item::AutoReconnect => "horizon.extras.auto_reconnect.tooltip",
             Item::UiSoundReserve => "horizon.extras.ui_sound_reserve.tooltip",
             Item::MusicPage => "horizon.extras.music_page.tooltip",
-            Item::MouseTweaks => "horizon.extras.mouse_tweaks.tooltip",
-            Item::MouseTweaksWheel => "horizon.extras.mouse_tweaks_wheel.tooltip",
-            Item::Sort => "horizon.extras.sort.tooltip",
-            Item::SortKey => "horizon.extras.sort_key.tooltip",
             Item::ShaderPackKey => "horizon.extras.shader_pack_key.tooltip",
             Item::NoAi => "horizon.extras.no_ai.tooltip",
             Item::AgentControl => "horizon.extras.agent_control.tooltip",
@@ -810,7 +859,7 @@ impl Item {
             Item::ChatIndicator => "horizon.extras.chat_indicator.tooltip",
             Item::WheelCyclesSettings => "horizon.extras.wheel_cycles_list_settings.tooltip",
             Item::PackBrowser => "horizon.extras.pack_browser.tooltip",
-            Item::TitleBannerParallax => "horizon.extras.title_banner_parallax.tooltip",
+            Item::TitleBannerMode => "horizon.extras.title_banner_mode.tooltip",
             Item::Pvp(o) => o.description_key(),
         }
     }
@@ -827,16 +876,13 @@ impl Item {
     pub fn caption(self) -> &'static str {
         match self {
             Item::SpyglassPolarLook => "Spyglass look at the poles",
+            Item::LodZoomDetail => "LOD zoom detail",
             Item::Fullbright => "Fullbright",
             Item::DynamicLights => "Dynamic lights",
             Item::HideBlockParticles => "Hide block-break particles",
             Item::AutoReconnect => "Auto-reconnect",
             Item::UiSoundReserve => "Keep channels for UI sounds",
             Item::MusicPage => "Music page",
-            Item::MouseTweaks => "Mouse Tweaks controls",
-            Item::MouseTweaksWheel => "Scroll wheel moves items",
-            Item::Sort => "Sort buttons",
-            Item::SortKey => "Sort key",
             Item::ShaderPackKey => "Shader pack key",
             Item::ChatAnimation => "Smooth chat",
             Item::ChatIndicator => "Message indicator",
@@ -846,7 +892,7 @@ impl Item {
             Item::Splitscreen => "Splitscreen",
             Item::WheelCyclesSettings => "Scroll wheel changes settings",
             Item::PackBrowser => "Resource pack browser",
-            Item::TitleBannerParallax => "3D title banner parallax",
+            Item::TitleBannerMode => "3D title banner",
             Item::Pvp(o) => o.caption(),
         }
     }
@@ -855,14 +901,12 @@ impl Item {
         use Item::*;
         Some(match self {
             UiSoundReserve => return None,
-            MouseTweaksWheel => MouseTweaks,
-            SortKey => Sort,
             ChatIndicator => ChatAnimation,
             Pvp(o) => return o.parent().map(Pvp),
-            Fullbright | DynamicLights | HideBlockParticles | MouseTweaks | Sort
-            | ShaderPackKey | AutoReconnect | NoAi | AgentControl | ReproKeys | Splitscreen
-            | ChatAnimation | WheelCyclesSettings | MusicPage | PackBrowser
-            | TitleBannerParallax | SpyglassPolarLook => {
+            Fullbright | DynamicLights | HideBlockParticles | ShaderPackKey | AutoReconnect
+            | NoAi | AgentControl | ReproKeys | Splitscreen | ChatAnimation
+            | WheelCyclesSettings | MusicPage | PackBrowser | TitleBannerMode
+            | SpyglassPolarLook | LodZoomDetail => {
                 return None;
             }
         })
@@ -872,6 +916,9 @@ impl Item {
         match self {
             Item::SpyglassPolarLook => {
                 "Looking up or down with a spyglass, the horizontal look gets slower as cos(pitch): this speeds it up by 1/cos(pitch), up to 8× (from 82.8°), so the picture moves sideways about as far as at the horizon. The turn also rolls the picture faster at those angles. Off, the look is vanilla's."
+            }
+            Item::LodZoomDetail => {
+                "Refines distant terrain tiles inside a spyglass or zoom view while zoomed. Uses extra far-terrain tiles while zooming and releases them afterward."
             }
             Item::Fullbright => "Show blocks and entities at full light, even in dark areas.",
             Item::DynamicLights => {
@@ -888,18 +935,6 @@ impl Item {
             }
             Item::MusicPage => {
                 "Music & Sounds gets a Music... page: play any built-in track now, or turn one off so the game stops picking it. Nothing changes until you turn a track off."
-            }
-            Item::MouseTweaks => {
-                "Right-drag places one per slot, left-drag gathers the held item, Shift + left-drag moves every slot."
-            }
-            Item::MouseTweaksWheel => {
-                "Down sends one item of the slot to the other side, up brings one back."
-            }
-            Item::Sort => {
-                "Sorts the inventory, chests, barrels, ender chests and shulker boxes in creative tab order, merging stacks."
-            }
-            Item::SortKey => {
-                "Sorts the part under the cursor. Click, then press a key; Escape unbinds it."
             }
             Item::ShaderPackKey => {
                 "Turns the picked shader pack off, or turns the last one back on. Click, then press a key; Escape unbinds it."
@@ -927,8 +962,8 @@ impl Item {
             Item::PackBrowser => {
                 "Select Resource Packs gets an Add button that searches Modrinth and installs a pack into your packs folder. Off, the game never contacts Modrinth."
             }
-            Item::TitleBannerParallax => {
-                "After a minute idle on the title screen, the 3D \"RUST EDITION\" banner smoothly tilts toward the cursor. Off, the banner stays static."
+            Item::TitleBannerMode => {
+                "Leave the title screen idle for a minute and see how a Rust Edition does things. Off, the banner stays static."
             }
         }
     }
@@ -940,16 +975,15 @@ impl Item {
             Item::UiSoundReserve => Some(Cost::None),
             Item::MusicPage => Some(Cost::None),
             Item::DynamicLights => Some(Cost::Low),
+            Item::LodZoomDetail => Some(Cost::Low),
             Item::ChatAnimation => Some(Cost::None),
             Item::HideBlockParticles
             | Item::AutoReconnect
-            | Item::MouseTweaks
-            | Item::Sort
             | Item::Splitscreen
             | Item::WheelCyclesSettings
             | Item::SpyglassPolarLook
             | Item::PackBrowser
-            | Item::TitleBannerParallax => Some(Cost::None),
+            | Item::TitleBannerMode => Some(Cost::None),
             _ => None,
         }
     }
@@ -957,15 +991,13 @@ impl Item {
     pub fn switch(self, e: &Extras) -> Option<bool> {
         Some(match self {
             Item::SpyglassPolarLook => e.spyglass_polar_look,
+            Item::LodZoomDetail => e.lod_zoom_detail,
             Item::Fullbright => e.fullbright,
             Item::DynamicLights => e.dynamic_lights,
             Item::HideBlockParticles => e.hide_block_particles,
             Item::AutoReconnect => e.auto_reconnect,
             Item::UiSoundReserve => e.ui_sound_reserve,
             Item::MusicPage => e.music_page,
-            Item::MouseTweaks => e.mouse_tweaks,
-            Item::MouseTweaksWheel => e.mouse_tweaks_wheel,
-            Item::Sort => e.sort,
             Item::ChatAnimation => e.chat_animation,
             Item::ChatIndicator => e.chat_indicator,
             Item::NoAi => e.no_ai,
@@ -974,16 +1006,15 @@ impl Item {
             Item::Splitscreen => e.splitscreen,
             Item::WheelCyclesSettings => e.wheel_cycles_settings,
             Item::PackBrowser => e.pack_browser,
-            Item::TitleBannerParallax => e.title_banner_parallax,
             Item::Pvp(o) => return o.switch(&e.pvp),
-            _ => return None,
+            Item::ShaderPackKey | Item::TitleBannerMode => return None,
         })
     }
     /// The value of the other items, as their button shows it.
     pub fn value(self, e: &Extras) -> String {
         match self {
-            Item::SortKey => crate::keybinds::display_name(&e.sort_key).plain(),
             Item::ShaderPackKey => crate::keybinds::display_name(&e.shader_pack_key).plain(),
+            Item::TitleBannerMode => e.title_banner_mode.label(),
             Item::Pvp(o) if o.switch(&e.pvp).is_none() => o.value(&e.pvp).unwrap_or_default(),
             other => match other.switch(e) {
                 Some(true) => crate::lang::get_or("On", "On"),
@@ -996,15 +1027,13 @@ impl Item {
     pub fn cycle(self, e: &mut Extras, back: bool) {
         match self {
             Item::SpyglassPolarLook => e.spyglass_polar_look = !e.spyglass_polar_look,
+            Item::LodZoomDetail => e.lod_zoom_detail = !e.lod_zoom_detail,
             Item::Fullbright => e.fullbright = !e.fullbright,
             Item::DynamicLights => e.dynamic_lights = !e.dynamic_lights,
             Item::HideBlockParticles => e.hide_block_particles = !e.hide_block_particles,
             Item::AutoReconnect => e.auto_reconnect = !e.auto_reconnect,
             Item::UiSoundReserve => e.ui_sound_reserve = !e.ui_sound_reserve,
             Item::MusicPage => e.music_page = !e.music_page,
-            Item::MouseTweaks => e.mouse_tweaks = !e.mouse_tweaks,
-            Item::MouseTweaksWheel => e.mouse_tweaks_wheel = !e.mouse_tweaks_wheel,
-            Item::Sort => e.sort = !e.sort,
             Item::ChatAnimation => e.chat_animation = !e.chat_animation,
             Item::ChatIndicator => e.chat_indicator = !e.chat_indicator,
             Item::NoAi => e.no_ai = !e.no_ai,
@@ -1013,15 +1042,14 @@ impl Item {
             Item::Splitscreen => e.splitscreen = !e.splitscreen,
             Item::WheelCyclesSettings => e.wheel_cycles_settings = !e.wheel_cycles_settings,
             Item::PackBrowser => e.pack_browser = !e.pack_browser,
-            Item::TitleBannerParallax => e.title_banner_parallax = !e.title_banner_parallax,
+            Item::TitleBannerMode => e.title_banner_mode = e.title_banner_mode.step(back),
             Item::Pvp(o) => o.cycle(&mut e.pvp, back),
-            Item::SortKey | Item::ShaderPackKey => {}
+            Item::ShaderPackKey => {}
         }
     }
     /// The key name the options screen waits on for a key item.
     pub fn key_name(self) -> Option<&'static str> {
         match self {
-            Item::SortKey => Some(SORT_KEY),
             Item::ShaderPackKey => Some(SHADER_PACK_KEY),
             Item::Pvp(crate::pvp::Opt::HudEditorKey) => Some(crate::pvp::HUD_EDITOR_KEY),
             _ => None,
@@ -1035,6 +1063,22 @@ mod tests {
 
     /// An official mod gets its own extra's written keys, as the extra read them; any other
     /// mod, and a key the file lacks, gets nothing.
+    #[test]
+    fn lod_zoom_detail_defaults_on_and_toggles() {
+        let mut e = Extras::default();
+        assert!(e.lod_zoom_detail);
+        assert_eq!(Item::LodZoomDetail.switch(&e), Some(true));
+        Item::LodZoomDetail.cycle(&mut e, false);
+        assert!(!e.lod_zoom_detail);
+        assert_eq!(Item::LodZoomDetail.switch(&e), Some(false));
+        Item::LodZoomDetail.cycle(&mut e, false);
+        assert!(e.lod_zoom_detail);
+        assert!(!Extras::parse("lodZoomDetail:false\n").lod_zoom_detail);
+        assert!(Extras::parse("lodZoomDetail:true\n").lod_zoom_detail);
+        assert!(Extras::parse("").lod_zoom_detail);
+        assert!(e.serialize().contains("lodZoomDetail:true\n"));
+    }
+
     #[test]
     fn moved_settings_are_the_calling_mods_written_keys() {
         let owned = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
@@ -1099,7 +1143,7 @@ mod tests {
         let d = Extras::default();
         assert!(!d.fullbright && !d.dynamic_lights);
         assert!(!d.zoom && !d.fps && !d.keystrokes && !d.minimap && !d.auto_reconnect);
-        assert!(!d.mouse_tweaks && !d.sort && !d.ui_sound_reserve);
+        assert!(!d.ui_sound_reserve);
         assert!(!d.hide_block_particles);
         assert!(!d.music_page && d.music_off.is_empty());
         assert!(!d.wheel_cycles_settings);
@@ -1132,11 +1176,7 @@ mod tests {
         assert!(e.hide_block_particles);
         assert_eq!(Item::HideBlockParticles.switch(&e), Some(true));
         let only = Extras::parse("hideBlockParticles:true\n");
-        assert!(only.hide_block_particles && !only.sort);
-        e.mouse_tweaks = true;
-        e.mouse_tweaks_wheel = false;
-        e.sort = true;
-        e.sort_key = "key.keyboard.r".into();
+        assert!(only.hide_block_particles && !only.chat_animation);
         e.chat_animation = true;
         e.chat_indicator = false;
         assert!(!e.splitscreen);
@@ -1151,10 +1191,26 @@ mod tests {
         assert!(!e.music_page);
         Item::MusicPage.cycle(&mut e, false);
         assert_eq!(Item::MusicPage.switch(&e), Some(true));
-        assert!(!d.title_banner_parallax);
-        assert!(!e.title_banner_parallax);
-        Item::TitleBannerParallax.cycle(&mut e, false);
-        assert_eq!(Item::TitleBannerParallax.switch(&e), Some(true));
+        assert_eq!(d.title_banner_mode, TitleBannerMode::Off);
+        assert_eq!(Item::TitleBannerMode.switch(&e), None);
+        Item::TitleBannerMode.cycle(&mut e, false);
+        assert_eq!(e.title_banner_mode, TitleBannerMode::Tilt);
+        for mode in TitleBannerMode::ALL {
+            e.title_banner_mode = mode;
+            let serialized = e.serialize();
+            assert!(serialized.contains(&format!("titleBannerMode:{}\n", mode.key())));
+            assert_eq!(Extras::parse(&serialized).title_banner_mode, mode);
+        }
+        assert_eq!(
+            Extras::parse("titleBannerParallax:true\n").title_banner_mode,
+            TitleBannerMode::Tilt
+        );
+        assert_eq!(
+            Extras::parse("titleBannerParallax:false\n").title_banner_mode,
+            TitleBannerMode::Off
+        );
+        Item::TitleBannerMode.cycle(&mut e, true);
+        assert_eq!(e.title_banner_mode, TitleBannerMode::Rust);
         e.macos_shift_hotbar_scroll_fix = true;
         assert_eq!(Extras::parse(&e.serialize()), e);
     }
@@ -1327,8 +1383,8 @@ mod tests {
     #[test]
     fn items_cycle_through_their_values() {
         let mut e = Extras::default();
-        Item::Sort.cycle(&mut e, true);
-        assert_eq!(Item::Sort.value(&e), "On");
+        Item::AutoReconnect.cycle(&mut e, true);
+        assert_eq!(Item::AutoReconnect.value(&e), "On");
         // The minimap's old keys still parse, for the move to its mod.
         assert_eq!(
             Extras::parse("minimapSize:7\nminimapZoom:3").minimap_zoom,
@@ -1513,5 +1569,11 @@ mod tests {
             );
         }
         println!("{table}{forwards_table}");
+    }
+
+    #[test]
+    fn pack_browser_row_follows_provider_availability() {
+        assert!(!rows_for(false).contains(&Ok(Item::PackBrowser)));
+        assert!(rows_for(true).contains(&Ok(Item::PackBrowser)));
     }
 }

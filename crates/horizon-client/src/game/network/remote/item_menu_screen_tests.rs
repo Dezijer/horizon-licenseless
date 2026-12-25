@@ -17,7 +17,7 @@ use mod_api::{
     MenuScreenClickEvent, MenuScreenDrawEvent, MenuScreenEvent, MenuScreenTooltipEvent,
     MenuSlotPlace, ModEntry, Mods, Registrar, RegistrationContext, ScreenClickEvent,
     ScreenDrawEvent, ScreenEvent, ScreenMouseButtonPressedPreEvent, ScreenRenderBackgroundEvent,
-    ScreenTooltipEvent, ServerHost,
+    ScreenTooltipEvent, ServerHost, wire::published,
 };
 use std::{
     fs,
@@ -53,16 +53,7 @@ impl MenuPart for Storage {
         Some(mod_api::Screen {
             width: 196.0,
             height: 154.0,
-            slots: vec![
-                Some(mod_api::ScreenSlot {
-                    position: [29.0, 20.0],
-                    no_item_icon: None,
-                }),
-                Some(mod_api::ScreenSlot {
-                    position: [80.0, 30.0],
-                    no_item_icon: None,
-                }),
-            ],
+            slots: vec![Some([29.0, 20.0]), Some([80.0, 30.0])],
             inventory_x: 18.0,
             inventory_y: 72.0,
             ..Default::default()
@@ -99,20 +90,25 @@ impl mod_api::BlockPart for Machine {}
 impl BlockEntityPart for Machine {
     fn screen(&self, _: &dyn Host, event: &mut ScreenEvent<'_>) -> Option<mod_api::Screen> {
         assert!(matches!(event.block, MACHINE | CHEST_BLOCK));
-        Some(mod_api::Screen {
+        let screen = mod_api::Screen {
             width: 176.0,
             height: 165.0,
-            slots: vec![
-                Some(mod_api::ScreenSlot {
-                    position: [35.0, 41.0],
-                    no_item_icon: BAD_ICON.get().then(|| "packtest:missing".into()),
-                }),
-                None,
-            ],
+            slots: vec![Some([35.0, 41.0]), None, None],
             inventory_x: 8.0,
             inventory_y: 83.0,
             ..Default::default()
-        })
+        };
+        if !BAD_ICON.get() {
+            return Some(screen);
+        }
+        // A mod built with SDK c666da0ce8 names a slot's icon in the screen it answers, also for the
+        // game's own menu types, which `menu_screen_extras` refuses.
+        let mut sent = published::Screen::from(&screen);
+        sent.slots[2] = Some(published::ScreenSlotOrPosition(published::ScreenSlot {
+            position: [53.0, 41.0],
+            no_item_icon: Some("packtest:missing".into()),
+        }));
+        Some(sent.into())
     }
 
     fn screen_draw(&self, _: &dyn ClientHost, event: &mut ScreenDrawEvent<'_>) {
@@ -413,7 +409,7 @@ fn check_client_menus(game: &mut Game<'_>, packets: MenuPackets) {
     assert_eq!(BLOCK_DRAWS.load(Ordering::Relaxed), 1);
     assert_eq!(ITEM_DRAWS.load(Ordering::Relaxed), 0);
     let (x, y) = game.inventory_origin(&batch);
-    game.cursor = (x + 14.0, y + 12.0);
+    game.cursor = (x + 14.0, y + 12.0).into();
     assert_eq!(game.native_screen_button(&batch, true), Some(5));
     assert_eq!(game.native_screen_tooltip_lines(&batch), [MACHINE]);
     assert!(!batch.vertices.iter().any(|v| v.color == 0xff12_3412));
@@ -437,11 +433,11 @@ fn check_client_menus(game: &mut Game<'_>, packets: MenuPackets) {
             .any(|v| v.color == 0xff12_3412 && v.pos == [52.0, 38.0])
     );
     let (x, y) = game.inventory_origin(&batch);
-    game.cursor = (x + 14.0, y + 12.0);
+    game.cursor = (x + 14.0, y + 12.0).into();
     assert_eq!(game.native_screen_button(&batch, true), Some(37));
     assert_eq!(game.native_screen_button(&batch, false), None);
     assert_eq!(game.native_screen_tooltip_lines(&batch), ["Storage 37"]);
-    game.cursor = (x + 30.0, y + 21.0);
+    game.cursor = (x + 30.0, y + 21.0).into();
     assert_eq!(game.native_screen_button(&batch, true), None);
     assert_eq!(game.native_screen_tooltip_lines(&batch), ["Storage 37"]);
     let view = game.screen_view(&batch, Screen::Inventory);
@@ -468,7 +464,11 @@ fn check_chest_screen_origins(game: &mut Game<'_>, block: Vec<C>, item: Vec<C>) 
     assert!(block.iter().any(origin));
     assert!(!item.iter().any(origin));
     let bare_block: Vec<_> = block.iter().filter(|p| !origin(p)).cloned().collect();
-    let reopen = bare_block.iter().find(|p| matches!(p, C::OpenScreen(_))).unwrap().clone();
+    let reopen = bare_block
+        .iter()
+        .find(|p| matches!(p, C::OpenScreen(_)))
+        .unwrap()
+        .clone();
 
     place_machine(game, CHEST_BLOCK, 9);
     apply(game, block);

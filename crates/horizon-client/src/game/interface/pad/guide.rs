@@ -7,7 +7,7 @@ use horizon_client::actions::Action;
 use horizon_client::{
     first_person::Hand,
     gamepad::{GuideDetail, Rect},
-    gameplay_guide::{self, Active, Facts, MenuFacts, Row, Target, Under, Verb},
+    gameplay_guide::{self, Active, Facts, InteractionView, MenuFacts, Row, Target, Under, Verb},
     hud::HudBatch,
     hud_kit::hint::{self, HintRow, Look, Side},
     hud_kit::plate::Plate,
@@ -87,11 +87,10 @@ impl Game<'_> {
                 facts
             }
         };
-        let guide = gameplay_guide::resolve(&facts, &self.settings.controller)
-            .at_detail(self.settings.controller.guide_detail);
+        let view = InteractionView::play(facts, &self.settings.controller);
         let mut taken = Self::guide_taken(batch, from);
         // The right column first: the left has the rows it can better do without.
-        self.draw_guide_columns(batch, false, &guide, &mut taken);
+        self.draw_guide_columns(batch, false, &view, &mut taken);
     }
 
     /// Both columns, the right first. A row that would run into the other column or past the
@@ -101,14 +100,14 @@ impl Game<'_> {
         &mut self,
         batch: &mut HudBatch,
         up: bool,
-        guide: &gameplay_guide::Guide,
+        guide: &InteractionView,
         taken: &mut Vec<Rect>,
     ) {
         let view = batch.width;
         let right = gameplay_guide::row_room(view);
-        let widest = self.draw_guide_column(batch, false, up, &guide.right, taken, right);
+        let widest = self.draw_guide_column(batch, false, up, guide.rows(false), taken, right);
         let left = gameplay_guide::left_room(view, widest);
-        self.draw_guide_column(batch, true, up, &guide.left, taken, left);
+        self.draw_guide_column(batch, true, up, guide.rows(true), taken, left);
     }
 
     /// What's drawn since vertex `from`, minus what fills the view: what rows keep off.
@@ -151,13 +150,13 @@ impl Game<'_> {
             return;
         }
         let facts = self.pad_menu_guide_facts(batch);
-        let guide =
-            gameplay_guide::resolve_menu(&facts).at_detail(self.settings.controller.guide_detail);
+        let view = InteractionView::menu(&facts, &self.settings.controller);
         let mut taken = Self::guide_taken(batch, from);
-        self.draw_guide_columns(batch, true, &guide, &mut taken);
+        self.draw_guide_columns(batch, true, &view, &mut taken);
     }
 
     fn pad_menu_guide_facts(&mut self, batch: &HudBatch) -> MenuFacts {
+        let cursor = self.cursor.input();
         let creative = self.screen == Screen::Creative;
         // The creative grid's items aren't slots: there, only what the screen's buttons do.
         let under = if creative || self.spectator() {
@@ -169,7 +168,7 @@ impl Game<'_> {
             }
         } else if self.recipe_book_under_pointer() {
             Under::Control
-        } else if let Some(slot) = self.slot_at(batch, self.cursor.0, self.cursor.1) {
+        } else if let Some(slot) = self.slot_at(batch, cursor.0, cursor.1) {
             let stack = self.slot_view(slot);
             let same = match (&stack, &self.carried) {
                 (Some(a), Some(b)) => a.same_item_same_components(b),
@@ -389,7 +388,11 @@ impl Game<'_> {
             let takes = if spectator {
                 self.spectator_crosshair().then_some(Verb::Open)
             } else if let Some(object) = &object {
-                self.pad_guide_object(object.id, object.distance)
+                Hand::BOTH
+                    .into_iter()
+                    .any(|hand| !self.with_hand(hand, |g| g.held_on_cooldown()))
+                    .then(|| self.pad_guide_object(object.id, object.distance))
+                    .flatten()
             } else {
                 mob.and_then(|(i, _, _)| self.pad_guide_mob(i))
             };
@@ -505,7 +508,7 @@ impl Game<'_> {
 
     /// What a boat, minecart or frame takes (`remote_use_entity`): a cart whose interact passes
     /// leaves the click to the item, and so does a painting.
-    fn pad_guide_object(&self, id: i32, distance: f64) -> Option<Verb> {
+    fn pad_guide_object(&mut self, id: i32, distance: f64) -> Option<Verb> {
         // Primed TNT inherits Entity.interact's default PASS. The held item
         // can still offer its own action.
         if self.tnts.iter().any(|tnt| tnt.id as i32 == id) {
@@ -541,9 +544,13 @@ impl Game<'_> {
             return None;
         }
         // ItemFrame.interact: a fixed frame, or an empty one with nothing to put in it, passes.
-        if let Some(frame) = self.item_frames.iter().find(|f| f.id as i32 == id) {
-            let held = self.held().is_some() || self.offhand.is_some();
-            if frame.fixed || (frame.item.is_none() && !held) {
+        // A hand on cooldown passes before that, so its stack is nothing to put in.
+        let frame = self.item_frames.iter().find(|f| f.id as i32 == id);
+        if let Some((fixed, empty)) = frame.map(|f| (f.fixed, f.item.is_none())) {
+            let mut puts = Hand::BOTH
+                .into_iter()
+                .map(|hand| self.with_hand(hand, |g| g.held().is_some() && !g.held_on_cooldown()));
+            if fixed || (empty && !puts.any(|puts| puts)) {
                 return None;
             }
         }
@@ -551,13 +558,14 @@ impl Game<'_> {
     }
 
     /// What mob `i` takes from either hand (`remote_mob_would_take`, which stands for the click).
+    /// A hand whose item is on cooldown passes.
     fn pad_guide_mob(&mut self, i: usize) -> Option<Verb> {
         if self.is_level_player(self.mobs.get(i)?.id as i32) {
             return None;
         }
-        let hand = Hand::BOTH
-            .into_iter()
-            .find(|hand| self.remote_mob_would_take(i, *hand))?;
+        let hand = Hand::BOTH.into_iter().find(|hand| {
+            !self.with_hand(*hand, |g| g.held_on_cooldown()) && self.remote_mob_would_take(i, *hand)
+        })?;
         let m = self.mobs.get(i)?;
         let stack = match hand {
             Hand::Main => self.stack_in(self.selected),
@@ -652,8 +660,8 @@ impl Game<'_> {
             }
             "trident" => {
                 // TridentItem.use: not about to break, and Riptide needs water or rain.
-                let riptide = stack.enchantment_level("minecraft:riptide") > 0;
-                if stack.damage >= self.trident_max_damage(&stack).saturating_sub(1)
+                let riptide = self.trident_spin_strength(&stack) > 0.0;
+                if self.trident_next_damage_will_break(&stack)
                     || (riptide && !self.in_water_or_rain())
                 {
                     return None;
@@ -706,9 +714,9 @@ impl Game<'_> {
             return false;
         }
         let info = self.items().get(&carried.item);
-        if (500..504).contains(&slot) {
+        if (560..564).contains(&slot) {
             const ARMOR: [&str; 4] = ["head", "chest", "legs", "feet"];
-            return info.is_some_and(|i| i.equip_slot.as_deref() == Some(ARMOR[slot - 500]));
+            return info.is_some_and(|i| i.equip_slot.as_deref() == Some(ARMOR[slot - 560]));
         }
         // A full stack of the same thing has no room, and a click does nothing.
         let max = info.map_or(64, |i| i.max_stack);
@@ -723,9 +731,10 @@ impl Game<'_> {
 
 #[cfg(test)]
 mod target_tests {
-    use super::Target;
+    use super::{Target, Verb};
     use crate::game::native_entity_refs::tests::with_client_game;
-    use horizon_client::motion::PlayerMotion;
+    use horizon_client::{entities::ItemFrame, items::ItemStack, mobs::Mob, motion::PlayerMotion};
+    use horizon_core::random::{EntityRandom, LegacyRandom};
     use horizon_core::{geometry::Vec3, position::BlockPos};
 
     #[test]
@@ -733,7 +742,6 @@ mod target_tests {
     fn primed_tnt_prompts_to_attack_without_an_entity_use() {
         with_client_game(|game| {
             game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 3.5)).unwrap());
-            game.entity_reach = 3.0;
             game.yaw = 0.0;
             game.pitch = 0.0;
             game.add_primed_tnt(BlockPos::new(0, 65, 5), 0.0, 80, None, None);
@@ -744,6 +752,111 @@ mod target_tests {
                     takes: None
                 }
             ));
+        });
+    }
+
+    /// A hand whose item is on cooldown passes, so a cow isn't fed, and a boat is ridden only
+    /// with the other hand.
+    #[test]
+    #[ignore = "daily"]
+    fn an_item_on_cooldown_prompts_no_entity_use() {
+        with_client_game(|game| {
+            game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5)).unwrap());
+            game.yaw = 0.0;
+            game.pitch = 40.0;
+            let at = Vec3::new(0.5, 64.0, 2.0);
+            let wheat = || Some(ItemStack::new("minecraft:wheat", 2));
+            for boat in [false, true] {
+                game.mobs.clear();
+                if boat {
+                    let oak = std::sync::Arc::from("oak");
+                    game.boats
+                        .push(crate::game::boats::Boat::new(43, oak, at, 0.0));
+                } else {
+                    let kind = game.res.mob_types().get("minecraft:cow").unwrap().clone();
+                    let mut cow = Mob::new(42, kind, at, 0.0);
+                    cow.health = cow.attrs.max_health;
+                    game.mobs.push(cow);
+                }
+                for (cooling, both_hands) in [(false, false), (true, false), (true, true)] {
+                    game.tick_mob = None;
+                    game.forced_hit = None;
+                    game.tick_hit.set(None);
+                    game.inventory[game.selected] = wheat();
+                    game.offhand = if both_hands { wheat() } else { None };
+                    game.cooldowns = Default::default();
+                    if cooling {
+                        game.cooldowns.add("minecraft:wheat".into(), 100);
+                    }
+                    let Target::Entity { takes, .. } = game.pad_guide_target(false).0 else {
+                        panic!("no entity: boat={boat}");
+                    };
+                    let right = match (boat, cooling, both_hands) {
+                        (false, false, _) => matches!(takes, Some(Verb::Feed)),
+                        (true, _, false) => matches!(takes, Some(Verb::Ride)),
+                        _ => takes.is_none(),
+                    };
+                    assert!(
+                        right,
+                        "boat={boat} cooling={cooling} both_hands={both_hands}"
+                    );
+                }
+            }
+        });
+    }
+
+    /// An empty frame takes a stack from a hand off cooldown; a filled one turns for any such hand.
+    #[test]
+    #[ignore = "daily"]
+    fn an_empty_frame_prompts_only_for_a_stack_off_cooldown() {
+        with_client_game(|game| {
+            game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5)).unwrap());
+            game.yaw = 0.0;
+            game.pitch = 0.0;
+            game.item_frames.push(ItemFrame {
+                attachment_lifetime: Default::default(),
+                join: Default::default(),
+                id: 44,
+                pos: [0, 65, 2],
+                facing: 2,
+                glow: false,
+                item: None,
+                rotation: 0,
+                drop_chance: 1.0,
+                fixed: false,
+                invisible: false,
+                custom_name: None,
+                random: EntityRandom::own(LegacyRandom::new(0)),
+                check_interval: 0,
+                size_answer: None,
+            });
+            game.inventory[game.selected] = Some(ItemStack::new("minecraft:wheat", 2));
+            for (filled, cooling, offhand, prompts) in [
+                (false, false, None, true),
+                (false, true, None, false),
+                (false, true, Some("minecraft:wheat"), false),
+                (false, true, Some("minecraft:stone"), true),
+                (true, true, None, true),
+                (true, true, Some("minecraft:wheat"), false),
+            ] {
+                game.tick_mob = None;
+                game.forced_hit = None;
+                game.tick_hit.set(None);
+                game.item_frames[0].item = filled.then(|| ItemStack::new("minecraft:stone", 1));
+                game.offhand = offhand.map(|item| ItemStack::new(item, 1));
+                game.cooldowns = Default::default();
+                if cooling {
+                    game.cooldowns.add("minecraft:wheat".into(), 100);
+                }
+                let Target::Entity { takes, .. } = game.pad_guide_target(false).0 else {
+                    panic!("no frame");
+                };
+                assert_eq!(
+                    matches!(takes, Some(Verb::Use)),
+                    prompts,
+                    "filled={filled} cooling={cooling} offhand={offhand:?}"
+                );
+            }
         });
     }
 }

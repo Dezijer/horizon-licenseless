@@ -6,13 +6,10 @@ use horizon_client::text::Text;
 use horizon_core::position::BlockPos;
 use std::sync::OnceLock;
 use {
-    horizon_core::{
-        nbt,
-        nbt::{Limits, Tag},
-    },
-    horizon_world::{
-        compression::Compression,
-        worldgen::structure::{Mirror, Rotation, StateTransforms},
+    horizon_core::nbt::Tag,
+    horizon_world::worldgen::structure::{
+        Mirror, Rotation, StateTransforms,
+        template_file::{TemplateFile, log_refusal},
     },
 };
 
@@ -21,25 +18,16 @@ fn num(n: impl std::fmt::Display) -> Text {
 }
 
 fn read_template_data(
+    id: &str,
     saved: &std::path::Path,
-    prepared: &std::path::Path,
-    resource: Option<horizon_assets::resource_source::Resource>,
+    resource: impl FnOnce() -> Option<horizon_assets::resource_source::Resource>,
 ) -> Option<Tag> {
-    let saved = std::iter::once_with(|| std::fs::read(saved).ok());
-    let resources = std::iter::once_with(|| match resource {
-        Some(resource) => resource.read().ok(),
-        None => std::fs::read(prepared).ok(),
-    });
-    for bytes in saved.chain(resources).flatten() {
-        let Ok(raw) = Compression::Gzip.decode(&bytes, 1 << 28) else {
-            continue;
-        };
-        if let Ok((mut named, _)) = nbt::read_named(&raw, Limits::templates()) {
-            horizon_world::datafix::update_structure(&mut named.tag);
-            return Some(named.tag);
-        }
-    }
-    None
+    let read = |file: std::io::Result<TemplateFile>| {
+        file.and_then(|file| file.tag())
+            .inspect_err(|e| log_refusal(id, e))
+            .ok()
+    };
+    read(TemplateFile::read(saved)).or_else(|| read(TemplateFile::of(&resource()?)))
 }
 
 impl Game<'_> {
@@ -57,7 +45,8 @@ impl Game<'_> {
             })
             .as_ref()
     }
-    /// A saved world template, or the winning passive/world-pack resource.
+    /// `StructureTemplateManager.tryLoad`: saved world first, then the
+    /// selected resource manager (`ResourceManagerTemplateSource.load`).
     pub(in crate::game) fn read_template_tag(&self, id: &str) -> Option<Tag> {
         use horizon_assets::resource_source::stays_inside;
         let (ns, path) = id.split_once(':').unwrap_or(("minecraft", id));
@@ -70,22 +59,10 @@ impl Game<'_> {
             .join(ns)
             .join("structures")
             .join(format!("{path}.nbt"));
-        let prepared = self
-            .options
-            .resources
-            .join("worldgen/structure")
-            .join(ns)
-            .join(format!("{path}.nbt"));
-        let name = format!("data/{ns}/structure/{path}.nbt");
-        // The built-in layers as `Game::resource` orders them: the game's own data unless
-        // `vanilla` is disabled, then the passive content.
-        let mut base = Vec::new();
-        if !self.cmds.vanilla_disabled {
-            base.push(&self.pack.data_source);
-        }
-        base.push(&self.pack.data_changes);
-        let resource = self.fns.data_resource(&name, &base);
-        read_template_data(&saved, &prepared, resource)
+        read_template_data(id, &saved, || {
+            self.fns
+                .data_resource(&format!("data/{ns}/structure/{path}.nbt"))
+        })
     }
     /// `/place structure` for a mod (`level.generate_structure`): `Structure.generate` for the
     /// chunk of `pos`, then `placeInChunk` for every chunk of the start's box. `None` when
@@ -354,6 +331,8 @@ impl Game<'_> {
 mod source_tests {
     use super::*;
     use horizon_assets::resource_source::{Resource, ResourceSource};
+    use horizon_core::nbt::{self, Limits};
+    use horizon_world::compression::Compression;
     use std::{io::Write, path::PathBuf};
 
     #[test]
@@ -380,10 +359,8 @@ mod source_tests {
                 .encode(&nbt::write_named(&named, Limits::templates()).unwrap())
                 .unwrap()
         };
-        let prepared = scratch.0.join("prepared.nbt");
         let saved = scratch.0.join("saved/probe.nbt");
         let jar = scratch.0.join("templates.jar");
-        std::fs::write(&prepared, bytes("base")).unwrap();
         {
             let mut archive = zip::ZipWriter::new(std::fs::File::create(&jar).unwrap());
             archive
@@ -398,7 +375,7 @@ mod source_tests {
         let source = ResourceSource::archive(&jar).unwrap();
         let resource = Resource::file(source, "data/example/structure/probe.nbt".into());
         let marker = |resource| {
-            read_template_data(&saved, &prepared, resource)
+            read_template_data("example:probe", &saved, || resource)
                 .unwrap()
                 .get("marker")
                 .cloned()
@@ -418,14 +395,12 @@ mod source_tests {
         );
         std::fs::remove_file(&saved).unwrap();
         assert!(
-            read_template_data(
-                &saved,
-                &prepared,
-                Some(Resource::bytes(b"invalid gzip".to_vec()))
-            )
+            read_template_data("example:probe", &saved, || Some(Resource::bytes(
+                b"invalid gzip".to_vec()
+            )))
             .is_none()
         );
-        assert_eq!(marker(None), Tag::String("base".into()));
+        assert!(read_template_data("example:probe", &saved, || None).is_none());
         std::fs::remove_file(&jar).unwrap();
         assert_eq!(marker(Some(resource)), Tag::String("archive".into()));
         assert!(!scratch.0.join("data").exists());
@@ -468,10 +443,10 @@ mod source_tests {
             )
             .unwrap();
         let saved = scratch.0.join("saved.nbt");
-        let missing = scratch.0.join("missing.nbt");
         std::fs::write(&saved, bytes).unwrap();
 
-        let loaded = read_template_data(&saved, &missing, None).expect("upgraded template");
+        let loaded =
+            read_template_data("example:probe", &saved, || None).expect("upgraded template");
         assert_eq!(
             loaded.get("DataVersion"),
             Some(&Tag::Int(horizon_world::datafix::CURRENT))

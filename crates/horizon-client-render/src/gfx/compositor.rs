@@ -2,13 +2,15 @@
 //! compositor puts each frame in its place on a window's surface: a texture copy where the
 //! surface takes one, a draw elsewhere (`Draw`). A window holds views but never owns them, so
 //! a view can later move to another window (another monitor, detached).
-use super::Renderer;
+use super::{Renderer, gpu_wait};
 use crate::Result;
 use std::sync::Arc;
 use winit::window::Window;
 
 pub struct Compositor {
-    surface: wgpu::Surface<'static>,
+    /// Before `surface`: fields drop in order.
+    _finish: gpu_wait::FinishOnDrop,
+    surface: Option<wgpu::Surface<'static>>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
@@ -55,7 +57,7 @@ impl Renderer {
         *self
             .spare_surface
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(compositor.surface);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = compositor.surface;
     }
 }
 
@@ -123,16 +125,36 @@ impl Compositor {
             view_formats: vec![],
             color_space: wgpu::SurfaceColorSpace::default(),
         };
-        surface.configure(device, &config);
+        let suspended = !super::drawable_size(size[0], size[1], max);
+        if !cfg!(target_os = "android") || !suspended {
+            gpu_wait::before_surface_change(device);
+            surface.configure(device, &config);
+        }
         Ok(Compositor {
-            surface,
+            _finish: gpu_wait::FinishOnDrop(Some(device.clone())),
+            surface: Some(surface),
             device: device.clone(),
             queue: queue.clone(),
             config,
             present_modes: caps.present_modes,
-            suspended: !super::drawable_size(size[0], size[1], max),
+            suspended,
             draw: (!copies).then(|| Draw::new(device, format)),
         })
+    }
+
+    fn configure(&self) {
+        if let Some(surface) = &self.surface {
+            gpu_wait::before_surface_change(&self.device);
+            surface.configure(&self.device, &self.config);
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn suspend_android_surface(&mut self) {
+        if let Some(surface) = self.surface.take() {
+            gpu_wait::before_surface_change(&self.device);
+            drop(surface);
+        }
     }
 
     /// Whether presenting here waits for the display: the effective mode
@@ -170,7 +192,9 @@ impl Compositor {
         };
         if mode != self.config.present_mode {
             self.config.present_mode = mode;
-            self.surface.configure(&self.device, &self.config);
+            if !cfg!(target_os = "android") || !self.suspended {
+                self.configure();
+            }
         }
     }
 
@@ -180,7 +204,7 @@ impl Compositor {
         if !self.suspended {
             self.config.width = width;
             self.config.height = height;
-            self.surface.configure(&self.device, &self.config);
+            self.configure();
         }
     }
 
@@ -192,11 +216,14 @@ impl Compositor {
         if self.suspended {
             return false;
         }
-        let frame = match self.surface.get_current_texture() {
+        let Some(surface) = &self.surface else {
+            return false;
+        };
+        let frame = match surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(f)
             | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                self.surface.configure(&self.device, &self.config);
+                self.configure();
                 return false;
             }
             _ => return false,
@@ -425,6 +452,7 @@ mod tests {
             format: FRAME,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let texels: Vec<u8> = (0..8)
             .flat_map(|row| (0..8).flat_map(move |column| [column, row, mark, 255]))
@@ -452,7 +480,11 @@ mod tests {
         };
         let info = adapter.get_info();
         eprintln!("drawn on {} ({:?})", info.name, info.backend);
-        let (device, queue) = crate::gfx::test_gpu::device(&adapter);
+        let Some((device, queue)) =
+            crate::gfx::test_gpu::request_device(&adapter, &Default::default())
+        else {
+            return;
+        };
         // A surface that offers Rgba8Unorm alone: the frames' channels swap on the way.
         let format = wgpu::TextureFormat::Rgba8Unorm;
         let target = device.create_texture(&wgpu::TextureDescriptor {
@@ -468,6 +500,7 @@ mod tests {
             format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let frames = [100, 200, 50].map(|mark| frame(&device, &queue, mark));
         let mut encoder = device.create_command_encoder(&Default::default());

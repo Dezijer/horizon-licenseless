@@ -42,6 +42,9 @@ impl LevelAccess for GameLevel<'_> {
     fn disable_carpet_duplication(&self) -> bool {
         self.exploits.disable_carpet_duplication
     }
+    fn disable_tnt_duplication(&self) -> bool {
+        self.exploits.disable_tnt_duplication
+    }
     fn place_sound_type(
         &self,
         pos: BlockPos,
@@ -63,6 +66,23 @@ impl LevelAccess for GameLevel<'_> {
     fn ensure_block_entity(&mut self, pos: BlockPos, state: BlockStateId) {
         let key = (pos.x, pos.y, pos.z);
         if !self.world.block_entities.stateful_entity(state.0)
+            || self.world.block_entities.get(&key).is_some()
+        {
+            return;
+        }
+        if let Some(entity) = self.new_block_entity_for_state(state) {
+            self.world.block_entities.insert(key, entity);
+        }
+    }
+    fn ensure_companion_block_entity(&mut self, pos: BlockPos, state: BlockStateId) {
+        let key = (pos.x, pos.y, pos.z);
+        let declared = self
+            .registry
+            .state(state)
+            .is_some_and(|s| horizon_client::block_entity_types::type_for(&s.name).is_some());
+        // A state-aware one was made in the write itself.
+        if !declared
+            || self.world.block_entities.stateful_entity(state.0)
             || self.world.block_entities.get(&key).is_some()
         {
             return;
@@ -97,22 +117,35 @@ impl LevelAccess for GameLevel<'_> {
         cancel
     }
     fn observe_neighbor_changed(
-        &self,
+        &mut self,
         ticks: &mut Ticks,
         pos: BlockPos,
         state: BlockStateId,
         changed: horizon_world::level::BlockId,
         moved: bool,
-    ) {
-        if self.native_authoritative
-            && api_values::block_state::block_listens(mod_api::HookId::NeighborChanged, state)
-        {
+    ) -> bool {
+        if !self.native_authoritative {
+            return false;
+        }
+        let reads = api_values::block_state::block_listens(mod_api::HookId::NeighborChanged, state);
+        let writes =
+            api_values::block_state::block_listens(mod_api::HookId::NeighborChangedV2, state);
+        if reads || writes {
             use api_values::TryIntoApi;
             let Ok(changed) = self.behaviours.table.default_state(changed).try_into_api() else {
-                return;
+                return false;
             };
-            self.native_neighbor_changed(ticks, self.dimension, pos, state, changed.block(), moved);
+            let (dimension, changed) = (self.dimension, changed.block());
+            if reads {
+                self.native_neighbor_changed(ticks, dimension, pos, state, changed, moved);
+            }
+            if writes {
+                self.native_neighbor_changed_v2(ticks, dimension, pos, state, changed, moved);
+            }
+            // The first cannot write, so only the second can have changed the block.
+            return writes;
         }
+        false
     }
     fn affect_neighbors_after_removal(
         &self,
@@ -422,6 +455,10 @@ impl LevelAccess for GameLevel<'_> {
     ) {
         self.piston_moved(piston, direction, extending, push, destroy);
     }
+    fn has_signal_source_hook(&self) -> bool {
+        self.native_authoritative
+            && mod_api::__private::has_scoped_hook(mod_api::HookId::IsSignalSource)
+    }
     fn adjust_signal_source(&self, state: BlockStateId, vanilla: bool) -> bool {
         let mut source = vanilla;
         if self.native_authoritative {
@@ -680,9 +717,34 @@ impl LevelAccess for GameLevel<'_> {
             );
         }
     }
+    fn placement_source(&self, context: &PlacementContext) -> Option<PlacementSource> {
+        if !self.native_authoritative
+            || !mod_api::__private::item_listens(mod_api::HookId::PlacementContext, &context.item)
+        {
+            return None;
+        }
+        let mut answer = None;
+        self.native_placement_context(self.dimension, context, &mut answer);
+        match answer? {
+            mod_api::PlacementSource::Player {
+                yaw,
+                pitch,
+                sneaking,
+            } if yaw.is_finite() && pitch.is_finite() => Some(PlacementSource::Player {
+                yaw,
+                pitch,
+                sneaking,
+            }),
+            mod_api::PlacementSource::Directional { direction } => {
+                Some(PlacementSource::Directional { direction })
+            }
+            _ => None,
+        }
+    }
     #[allow(clippy::option_option)]
     fn before_state_for_placement(
         &self,
+        ticks: &Ticks,
         state: BlockStateId,
         context: &PlacementContext,
         fluid: FluidState,
@@ -691,13 +753,30 @@ impl LevelAccess for GameLevel<'_> {
         // Asked on both sides, as vanilla asks `Block.getStateForPlacement`: a
         // remote client predicts placement with any local mod part for the block.
         if let Some(fluid) = native_world_read::api_fluid_state(fluid) {
-            self.native_state_for_placement(self.dimension, state, context, fluid, answer);
+            super::mod_api_host::LevelView::new(self, ticks).native_state_for_placement(
+                self.dimension,
+                state,
+                context,
+                fluid,
+                answer,
+            );
         }
     }
-    fn before_can_survive(&self, pos: BlockPos, state: BlockStateId, survives: &mut Option<bool>) {
+    fn before_can_survive(
+        &self,
+        ticks: &Ticks,
+        pos: BlockPos,
+        state: BlockStateId,
+        survives: &mut Option<bool>,
+    ) {
         // Asked on both sides, as vanilla asks `BlockBehaviour.canSurvive`: a
         // remote client predicts placement survival with any local mod part.
-        self.native_can_survive(self.dimension, pos, state, survives);
+        super::mod_api_host::LevelView::new(self, ticks).native_can_survive(
+            self.dimension,
+            pos,
+            state,
+            survives,
+        );
     }
     fn before_can_sustain_plant(
         &self,
@@ -817,6 +896,24 @@ impl LevelAccess for GameLevel<'_> {
         let key = (pos.x, pos.y, pos.z);
         self.open_containers.contains(&key) || self.golem_chests.contains(&key)
     }
+    /// `getBlockEntity(pos) instanceof Container` for
+    /// `JukeboxBlockEntity.isInPlaylistMode`, mirroring `Containers::view`'s
+    /// block-entity test.
+    fn block_entity_is_container(&self, pos: BlockPos) -> bool {
+        let key = (pos.x, pos.y, pos.z);
+        match self.world.block_entities.get(&key) {
+            Some(BlockEntity::Mod(m)) => {
+                !m.id().is_empty()
+                    && self
+                        .world
+                        .block_entities
+                        .mod_container(self.world.block(pos.x, pos.y, pos.z).0)
+                        .is_some()
+            }
+            Some(entity) => !entity.slots().is_empty(),
+            None => false,
+        }
+    }
     /// `ContainerOpenersCounter.recheckOpeners` for the block entity at `pos`,
     /// through `ChestBlock.tick`, `EnderChestBlock.tick` and `BarrelBlock.tick`:
     /// the count a recount of the players with that container open finds, and
@@ -911,6 +1008,17 @@ impl LevelAccess for GameLevel<'_> {
     fn biome_name(&self, pos: BlockPos) -> Option<&str> {
         let chunk = self.world.chunks.get(&(pos.x >> 4, pos.z >> 4))?;
         Some(&self.biomes.get(chunk.biome(pos.x, pos.y, pos.z)).name)
+    }
+    fn biome_temperature(
+        &self,
+        pos: BlockPos,
+    ) -> Option<horizon_world::worldgen::biome_temperature::BiomeTemperatureSettings> {
+        let chunk = self.world.chunks.get(&(pos.x >> 4, pos.z >> 4))?;
+        Some(
+            self.biomes
+                .get(chunk.biome(pos.x, pos.y, pos.z))
+                .temperature_settings(),
+        )
     }
     fn world_seed(&self) -> i64 {
         self.seed
@@ -1033,9 +1141,17 @@ impl LevelAccess for GameLevel<'_> {
         self.darken
     }
     fn sun_angle(&self, _pos: BlockPos) -> f32 {
+        let clock = |name: &str| {
+            self.clock_times
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map(|&(_, total)| total)
+                .unwrap_or(0)
+        };
         self.environment
             .sample(&horizon_client::environment::Sample {
                 day_time: self.world.day_time,
+                clock: Some(&clock),
                 ..Default::default()
             })
             .sun_angle
@@ -1250,6 +1366,9 @@ impl LevelAccess for GameLevel<'_> {
     ) -> Option<bool> {
         self.piston_carries_block_entity(pos, state)
     }
+    fn piston_block_entity_carriable(&self, pos: BlockPos, state: BlockStateId) -> bool {
+        self.block_entity_carriable(pos, state)
+    }
     fn carry_block_entity(&mut self, from: BlockPos, to: BlockPos) {
         self.carry_mod_block_entity(from, to);
     }
@@ -1311,7 +1430,7 @@ impl LevelAccess for GameLevel<'_> {
         {
             entity.clean_stacks(&self.items.component_defaults);
             self.world.block_entities.insert(key, entity);
-            if tag.get("LootTable").is_some() {
+            if tag.get("LootTable").is_some() || tag.get(horizon_client::block_entity_nbt::WAITING_LOOT).is_some() {
                 self.emit(LevelEvent::ContainerLootTable { pos, tag });
             }
         }

@@ -43,9 +43,8 @@ impl Game<'_> {
     ) -> Option<horizon_client::motion::SpawnProtection> {
         let radius = radius?;
         let spawn = self.level.world_spawn?;
-        (self.dim.id() == self.level.spawn_dimension()).then_some(
-            horizon_client::motion::SpawnProtection { spawn, radius },
-        )
+        (self.dim.id() == self.level.spawn_dimension())
+            .then_some(horizon_client::motion::SpawnProtection { spawn, radius })
     }
 
     pub(in crate::game) fn spawn_protects(
@@ -125,6 +124,19 @@ impl Game<'_> {
         );
     }
 
+    /// `ServerPlayer.sendBuildLimitMessage(true, limit)` for this game's own
+    /// acting player: the HUD overlay locally, a guest packet for a guest
+    /// (`send_overlay_message` picks), as vanilla's integrated connection
+    /// carries the server player's message to its client.
+    pub(in crate::game) fn build_limit_overlay(&mut self, limit: i32) {
+        let message = horizon_client::text::Text::translate(
+            "build.tooHigh",
+            &[horizon_client::text::Text::literal(limit.to_string())],
+        )
+        .with_color(horizon_client::text::RED);
+        self.send_overlay_message(message);
+    }
+
     /// A guest's client started or stopped flying (the hub applied it): the
     /// mods hear it with the guest's state swapped in, and when one cancels,
     /// the guest keeps what they had and is sent their abilities again, as
@@ -156,6 +168,25 @@ impl Game<'_> {
 
     /// A packet from a guest that the hub does not handle itself.
     pub(in crate::game) fn lan_guest_packet(&mut self, conn: u32, packet: S) {
+        let used = match &packet {
+            S::UseItemOn(p) => Some(p.sequence),
+            S::UseItem(p) => Some(p.sequence),
+            _ => None,
+        };
+        self.handle_guest_packet(conn, packet);
+        // However it was handled, dropped or refused, the prediction waits for it no longer.
+        if let Some(sequence) = used
+            && let Some(host) = self.lan.as_mut()
+        {
+            let _ = host.hub.update_guest(conn, |g| {
+                if let Some(record) = g.record.as_deref_mut() {
+                    record.dismiss(sequence);
+                }
+            });
+        }
+    }
+
+    fn handle_guest_packet(&mut self, conn: u32, packet: S) {
         // A crossing the hub's move check passed; a dead player's is refused, not dropped.
         if let S::CustomPayload(p) = &packet
             && p.channel == horizon_protocol::passage_sync::CROSS_CHANNEL
@@ -223,7 +254,7 @@ impl Game<'_> {
         let spectator = host.hub.guests[gi].spectator();
         let permission = host.hub.guests[gi].permission;
         let won_game = matches!(packet, S::ClientCommand(ref c) if c.action == 0)
-            && host.play.get(&conn).is_some_and(|p| p.won_game);
+            && host.hub.guest(conn).is_some_and(|g| g.won_game);
         match packet {
             S::PlayerAction(a) => match a.action {
                 0 => {
@@ -231,7 +262,12 @@ impl Game<'_> {
                         return;
                     };
                     host.hub.ack(conn, a.sequence);
-                    if !host.hub.guests.update(gi, |g| g.may_reach_block(a.pos)) {
+                    let context = &host.hub.loop_context;
+                    if !host
+                        .hub
+                        .guests
+                        .update(gi, |g| g.may_reach_block(context, a.pos))
+                    {
                         return;
                     }
                     // Past the reach check, above the build limit
@@ -360,7 +396,12 @@ impl Game<'_> {
                         return;
                     };
                     host.hub.ack(conn, a.sequence);
-                    if !host.hub.guests.update(gi, |g| g.may_reach_block(a.pos)) {
+                    let context = &host.hub.loop_context;
+                    if !host
+                        .hub
+                        .guests
+                        .update(gi, |g| g.may_reach_block(context, a.pos))
+                    {
                         return;
                     }
                     if a.pos[1] > self.world.shape.max_y() - 1 {
@@ -383,9 +424,18 @@ impl Game<'_> {
                     // untouched: `handleBlockBreakAction`'s maxY branch.
                     let above_limit = a.pos[1] > self.world.shape.max_y() - 1;
                     let outcome = {
+                        let context = &host.hub.loop_context;
                         let play = host.play.entry(conn).or_default();
                         host.hub.guests.update(gi, |g| {
-                            apply_dig_end_action(g, play, a.action, a.pos, a.sequence, above_limit)
+                            apply_dig_end_action(
+                                context,
+                                g,
+                                play,
+                                a.action,
+                                a.pos,
+                                a.sequence,
+                                above_limit,
+                            )
                         })
                     };
                     match outcome {
@@ -436,9 +486,34 @@ impl Game<'_> {
                         g.release_using_item();
                     });
                 }
+                // CANCEL_USE_ITEM: ServerPlayer.cancelUsingItem, which is
+                // stopUsingItem alone (no releaseUsing, no spectator gate).
+                // A riptide charge raised for the use ends with it, unlaunched.
+                7 => {
+                    if let Some(host) = self.lan.as_mut() {
+                        let _ = host.hub.update_guest(conn, |g| g.riptide_charge.take());
+                    }
+                    let used = self.lan.as_ref().and_then(|host| {
+                        host.play
+                            .get(&conn)
+                            .and_then(|play| play.using)
+                            .and_then(|(slot, _)| {
+                                let guest = &host.hub.guests[gi];
+                                if slot == crate::game::shield::OFFHAND_SLOT {
+                                    guest.offhand.clone()
+                                } else {
+                                    guest.inventory[slot].clone()
+                                }
+                            })
+                    });
+                    self.as_guest(conn, |g| match used {
+                        Some(stack) => g.stop_using_item(&stack),
+                        None => g.using = None,
+                    });
+                }
                 // SWAP_ITEM_WITH_OFFHAND: the hands swap and the item in use stops
                 // (ServerGamePacketListenerImpl.handlePlayerAction), not for spectators.
-                7 if !spectator => {
+                8 if !spectator => {
                     // The mods hear the swap first (LivingSwapItemsEvent.Hands):
                     // they may stop it, and the client is sent its slots again,
                     // or change what each hand gets. The
@@ -515,6 +590,10 @@ impl Game<'_> {
                         Some((old_off, old_main)) => (old_off.as_ref(), old_main.as_ref()),
                         None => (main.as_ref(), offhand.as_ref()),
                     };
+                    host.hub.record_guest_equip(
+                        conn,
+                        horizon_client::lan::prediction::window::EquipSwapCause::SwapOffhand,
+                    );
                     self.as_guest(conn, |g| {
                         g.player_on_equip("offhand", old_off, offhand.as_ref());
                         g.player_on_equip("mainhand", old_main, main.as_ref());
@@ -533,7 +612,7 @@ impl Game<'_> {
                     }
                 }
                 // STAB: `PiercingWeapon.attack` of a left click with a spear.
-                8 if !spectator => self.guest_jab(conn),
+                9 if !spectator => self.guest_jab(conn),
                 _ => {}
             },
             // handleSetCarriedItem: a new slot stops a main-hand use.
@@ -638,7 +717,7 @@ impl Game<'_> {
                     (g.uuid, g.name.clone())
                 };
                 self.as_guest(conn, |g| {
-                    g.swing_hand(Hand::Main, SwingAnimation::DEFAULT);
+                    g.swing_hand(Hand::Main, g.attack_animation());
                     g.reset_attack_strength();
                 });
                 self.native_player_attack_cooldown_reset(player, &name);
@@ -657,7 +736,10 @@ impl Game<'_> {
                 let hand = if p.hand == 1 { Hand::Off } else { Hand::Main };
                 // An item put in a decorated pot: the ledger sees the hand and the pot.
                 let observation = self.provenance_pot_before(conn, hit.pos);
+                let using = self.guest_using(conn);
                 let _ = self.guest_use_item_on(conn, gi, hit, hand);
+                // A use this packet started (food that plants, a brush), for the prediction.
+                self.guest_block_use_judged(conn, p.sequence, hand, using);
                 if let Some(host) = self.lan.as_mut() {
                     host.hub.guests.update(gi, |g| g.use_on_waiting = None);
                 }
@@ -683,25 +765,35 @@ impl Game<'_> {
                     } else {
                         g.inventory.get(g.selected).and_then(Option::as_ref)
                     };
-                    let item = held.map_or_else(|| "minecraft:air".to_owned(), |s| s.item.to_string());
+                    let item =
+                        held.map_or_else(|| "minecraft:air".to_owned(), |s| s.item.to_string());
                     (g.uuid, g.name.clone(), item)
                 };
-                let hand_name = if hand == Hand::Off { "offhand" } else { "mainhand" };
-                // Inside the guest's turn, as documented: listeners see the guest swapped in.
-                let _ = self.as_guest(conn, |g| {
-                    g.native_player_air_right_click(mod_api::__private::PlayerAirRightClickCall {
-                        player,
-                        name: &name,
-                        hand: hand_name,
-                        item: &item,
-                    });
+                let hand_name = if hand == Hand::Off {
+                    "offhand"
+                } else {
+                    "mainhand"
+                };
+                // Inside the guest's turn, so a listener's `acting_player()` is the guest.
+                let _ = self.as_guest_at(gi, conn, |game| {
+                    game.native_player_air_right_click(
+                        mod_api::__private::PlayerAirRightClickCall {
+                            player,
+                            name: &name,
+                            hand: hand_name,
+                            item: &item,
+                        },
+                    );
                 });
                 let _ = self.guest_use_item(conn, gi, hand, Some((p.yaw, p.pitch)));
                 // What the use slows, for the prediction's replay of the tick it came in.
                 self.guest_use_judged(conn, p.sequence);
             }
+            // ServerGamePacketListenerImpl.handleAttack swings no arm: the client's Punch follows.
             S::Attack(p) => {
+                let prior = self.click_animations.take();
                 let _ = self.guest_attack(conn, gi, p.id);
+                self.click_animations = prior;
             }
             S::Interact(p) => {
                 let hand = if p.hand == 1 { Hand::Off } else { Hand::Main };
@@ -714,7 +806,7 @@ impl Game<'_> {
             S::SetCreativeModeSlot(p) if p.slot < 0 => {
                 // The codec's count range is read before the handler's own checks, so the stack is
                 // validated before the creative and slot filters below.
-                let Some(stack) = self.item_from_network(&p.item) else {
+                let Ok(Some(stack)) = self.item_from_network(gi, &p.item) else {
                     return;
                 };
                 if !self.creative_stack_valid(gi, &stack) {
@@ -747,7 +839,9 @@ impl Game<'_> {
             }
             S::SetCreativeModeSlot(p) => {
                 // Slot 0 is the crafting result: not a slot to set.
-                let item = self.item_from_network(&p.item);
+                let Ok(item) = self.item_from_network(gi, &p.item) else {
+                    return;
+                };
                 // As above: the codec's count range comes before the creative and slot filters.
                 if item
                     .as_ref()
@@ -793,6 +887,12 @@ impl Game<'_> {
                     _ => None,
                 };
                 if let Some(equipment) = equipment {
+                    if let Some(host) = self.lan.as_mut() {
+                        host.hub.record_guest_equip(
+                            conn,
+                            horizon_client::lan::prediction::window::EquipSwapCause::CreativeSlot,
+                        );
+                    }
                     self.as_guest(conn, |g| {
                         g.player_on_equip(equipment, old.as_ref(), item.as_ref());
                     });
@@ -868,11 +968,9 @@ impl Game<'_> {
             }
             S::SetBeacon(p) => self.lan_station_beacon(conn, p.primary, p.secondary),
             S::SelectTrade(p) => self.lan_select_trade(conn, p.item),
-            S::ContainerClose(p) if self.lan_merchant_closed(conn, Some(p.container)) => {
-                self.guest_carried_back(gi);
-            }
             S::ContainerClose(p)
-                if self.lan_crafting_closed(conn, Some(p.container))
+                if self.lan_merchant_closed(conn, Some(p.container))
+                    || self.lan_crafting_closed(conn, Some(p.container))
                     || self.lan_station_closed(conn, Some(p.container))
                     || self.lan_mount_closed(conn, Some(p.container)) =>
             {
@@ -920,6 +1018,12 @@ impl Game<'_> {
                     || self.lan_lectern_click(conn, &p)
                     || self.lan_mount_click(conn, &p)
                 {
+                    if let Some(host) = self.lan.as_mut() {
+                        host.hub.record_guest_equip(
+                            conn,
+                            horizon_client::lan::prediction::window::EquipSwapCause::ContainerClick,
+                        );
+                    }
                     return;
                 }
                 let Some(host) = self.lan.as_mut() else {
@@ -948,14 +1052,20 @@ impl Game<'_> {
                 }
                 if let Some(observed) = observed {
                     let mut spawned = Vec::with_capacity(drops.len());
-                    self.drop_guest_items_reporting(gi, drops, |game, id| {
+                    self.drop_guest_items_reporting(gi, drops, true, |game, id| {
                         spawned.push(id.map(|id| game.provenance_entity_uuid(id)));
                     });
                     if let Some(host) = self.lan.as_mut() {
                         observed.record(&mut host.hub, &p, &spawned);
                     }
                 } else {
-                    self.drop_guest_items(gi, drops);
+                    self.drop_guest_items_reporting(gi, drops, true, |_, _| {});
+                }
+                if let Some(host) = self.lan.as_mut() {
+                    host.hub.record_guest_equip(
+                        conn,
+                        horizon_client::lan::prediction::window::EquipSwapCause::ContainerClick,
+                    );
                 }
             }
             S::ContainerClose(p) => {
@@ -995,6 +1105,9 @@ impl Game<'_> {
                 }
             }
             S::ChatCommand(c) => self.guest_chat_command(conn, &c.command),
+            S::CustomPayload(p) if p.channel == horizon_protocol::menu_extra::CHANNEL => {
+                self.inventory_extra_slot_pickup(conn, &p.data);
+            }
             S::CustomPayload(p) if p.channel == horizon_protocol::quiet::CHANNEL => {
                 self.guest_quiet_commands(conn, &p.data)
             }
@@ -1246,6 +1359,15 @@ impl Game<'_> {
                 self.guest_try_suggestions(conn);
             }
             S::PlaceRecipe(p) => self.lan_place_recipe(conn, &p),
+            // handleDebugSubscriptionRequest: the requested set replaces the
+            // connection's; the permission gate applies when emitters read
+            // it (ServerPlayer.debugSubscriptions), not here.
+            S::DebugSubscriptionRequest(p) => {
+                let Some(host) = self.lan.as_mut() else {
+                    return;
+                };
+                host.hub.request_debug_subscriptions(conn, &p.subscriptions);
+            }
             // handleClientCommand: PERFORM_RESPAWN after the poem leaves the End
             // (the next server tick sends the player on).
             S::ClientCommand(c) if c.action == 0 && won_game => {
@@ -1275,15 +1397,7 @@ impl Game<'_> {
                     if !g.world.loaded(p.pos[0], p.pos[2]) {
                         return None;
                     }
-                    let eye = g.eye_position()?;
-                    let d2: f64 = (0..3)
-                        .map(|a| {
-                            let lo = f64::from(p.pos[a]);
-                            (eye[a] - eye[a].clamp(lo, lo + 1.0)).powi(2)
-                        })
-                        .sum();
-                    let range = g.reach() + 1.0;
-                    if d2 >= range * range {
+                    if !g.within_block_interaction_range(p.pos, 1.0) {
                         return None;
                     }
                     // The block's item, a part's in its place, then the block
@@ -1464,13 +1578,15 @@ impl Game<'_> {
         self.item_enabled(&s.item) && s.count <= item_max
     }
 
-    pub(super) fn item_from_network(
-        &self,
+    fn item_from_network(
+        &mut self,
+        gi: usize,
         stack: &Option<horizon_protocol::item::Stack>,
-    ) -> Option<ItemStack> {
-        let s = stack.as_ref()?;
-        let out = self.lan.as_ref()?.hub.stack_from_network(s);
-        (out.count > 0 && &*out.item != "minecraft:air").then_some(out)
+    ) -> Result<Option<ItemStack>, ()> {
+        let Some(s) = stack else { return Ok(None) };
+        let hub = &mut self.lan.as_mut().ok_or(())?.hub;
+        let out = hub.stack_from_network(gi, s).ok_or(())?;
+        Ok((out.count > 0 && &*out.item != "minecraft:air").then_some(out))
     }
 
     /// `LivingEntity.tickDeath`: 20 ticks after dying the player is removed,
@@ -1564,6 +1680,7 @@ enum DigEndAction {
 ///   instead: the block is sent back and the active dig is left untouched. An ABORT from
 ///   out of reach is never corrected; it still ends the dig in progress.
 fn apply_dig_end_action(
+    context: &horizon_world::native_load_context::LoopContext,
     guest: &mut horizon_client::lan::guest::Guest,
     play: &mut GuestPlay,
     action: i32,
@@ -1576,7 +1693,7 @@ fn apply_dig_end_action(
     }
     match action {
         3 => {
-            if !guest.may_reach_block(pos) {
+            if !guest.may_reach_block(context, pos) {
                 return DigEndAction::Ignored;
             }
             if above_limit {
@@ -1586,7 +1703,7 @@ fn apply_dig_end_action(
         }
         2 => {
             let digging = play.digging.is_some();
-            let in_reach = guest.may_reach_block(pos);
+            let in_reach = guest.may_reach_block(context, pos);
             if in_reach && above_limit {
                 return DigEndAction::Corrected;
             }

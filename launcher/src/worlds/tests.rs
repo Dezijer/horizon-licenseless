@@ -247,7 +247,11 @@ fn a_world_java_holds_a_record_lock_on_is_not_locked() {
     assert_eq!(take(&java, libc::F_WRLCK), 0, "java's lock is taken");
     let refused = lock_world(&path);
     assert!(refused.is_err(), "java's open world is not locked");
+    assert!(lock_existing_world(&path).is_err());
     assert_eq!(take(&java, libc::F_UNLCK), 0);
+    let importing = lock_existing_world(&path).unwrap().unwrap();
+    assert_ne!(take(&java, libc::F_WRLCK), 0);
+    drop(importing);
     let held = lock_world(&path).unwrap();
     let probe = fs::File::options()
         .write(true)
@@ -419,6 +423,19 @@ fn mods_recorded_only_in_the_backup_level_file_are_listed() {
     let broken = all.iter().find(|w| w.folder == "Broken").unwrap();
     assert_eq!(broken.name, "Broken");
     assert!(broken.mods.is_empty());
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn a_gzip_level_with_a_corrupt_trailer_falls_back_to_stored_bytes() {
+    let home = scratch("bad-gzip-trailer");
+    let dir = world(&home, "World", vec![("LevelName", name("World"))]);
+    let file = dir.join("level.dat");
+    let mut stored = fs::read(&file).unwrap();
+    let crc = stored.len() - 8;
+    stored[crc] ^= 1;
+    fs::write(&file, &stored).unwrap();
+    assert_eq!(level_bytes(&file).unwrap(), stored);
     fs::remove_dir_all(home).unwrap();
 }
 

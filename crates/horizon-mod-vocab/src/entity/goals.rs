@@ -246,9 +246,15 @@ impl<'a> GoalContext<'a> {
     /// as [`MobRef::move_to_path`](crate::MobRef::move_to_path) does on the
     /// handle. The engine classifies each node's type on submit and trims the
     /// path; the path is followed as given rather than judged by that type.
-    /// A supplied path keeps no recompute target, so a block change on it or
-    /// the stuck check drops it without a search. As in vanilla, a goal of the
-    /// mob's own that creates a path replaces this one next tick. The mob this
+    /// As in vanilla `moveTo(path, speed)`, this leaves the navigation's last
+    /// searched target untouched: a block change near the path keeps the
+    /// supplied path when no search has run, and re-searches to that last
+    /// searched target otherwise; the stuck check and per-node timeout drop it
+    /// as for any path. Stopping navigation clears the path but does not cancel
+    /// a queued recompute: a nearby block update may restore a path to the last
+    /// searched target on a later tick, possibly after the timing gate defers
+    /// it. As in vanilla, a goal of the mob's own that creates a
+    /// path replaces this one next tick. The mob this
     /// goal runs on is always there, so the refusals are `NotFinite` and
     /// `Empty`, the same [`MoveToPathError`] the handle answers.
     pub fn move_to_path(&mut self, path: Vec<PathNode>, speed: f64) -> Result<(), MoveToPathError> {
@@ -268,6 +274,15 @@ impl<'a> GoalContext<'a> {
     /// rules refuse — and then the mob's target is unchanged.
     pub fn set_target(&mut self, target: Option<LivingRef>) -> bool {
         self.inner.set_target(target)
+    }
+    /// `Mob.doHurtTarget`: the mob's own melee blow against `target`, a mob or the player the
+    /// tick sees, as `MeleeAttackGoal` deals it: the held weapon's damage and enchantments, the
+    /// knockback and the species' extra effects. `MobRef::attack` cannot do this: the mob is held
+    /// out of the game for its own tick. It does not swing the arm, wait for a cooldown or check
+    /// reach. True means the blow was dealt, not that it landed. False for the mob itself, a
+    /// target the mob may not attack (`set_target`'s rule), a stale handle and the dragon.
+    pub fn attack(&mut self, target: LivingRef) -> bool {
+        self.inner.attack(target)
     }
     /// `getJumpControl().jump()`.
     pub fn jump(&mut self) {
@@ -313,6 +328,10 @@ pub trait GoalCxBackend {
     fn look_at(&mut self, at: [f64; 3]);
     /// `GoalContext::set_target`.
     fn set_target(&mut self, target: Option<LivingRef>) -> bool;
+    /// `GoalContext::attack`.
+    fn attack(&mut self, _target: LivingRef) -> bool {
+        false
+    }
     /// `GoalContext::jump`.
     fn jump(&mut self);
     /// `GoalContext::delta_movement`.

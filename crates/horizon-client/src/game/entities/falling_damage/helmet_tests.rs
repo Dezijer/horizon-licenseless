@@ -42,7 +42,7 @@ fn falling_impacts_wear_the_helmet_before_normal_armor_and_reduction() {
     // Equipment breaks are server notifications, with no local visual RNG.
     game.lan_acting = Some(1);
     let position = Vec3::new(4.5, 100.0, 4.5);
-    game.falling.push(FallingBlock {
+    game.falling.push(Box::new(FallingBlock {
         id: 71,
         state: game
             .pack
@@ -55,6 +55,7 @@ fn falling_impacts_wear_the_helmet_before_normal_armor_and_reduction() {
         previous: position,
         velocity: Vec3::ZERO,
         on_ground: false,
+        support: Default::default(),
         attachment_lifetime: Default::default(),
         rotation: [0.0; 2],
         join: Default::default(),
@@ -64,10 +65,11 @@ fn falling_impacts_wear_the_helmet_before_normal_armor_and_reduction() {
         drop_item: false,
         fall_distance: 0.0,
         stuck: Vec3::ZERO,
+        touched_water: false,
         damage: Default::default(),
         saved: None,
         size_answer: None,
-    });
+    }));
     let entity = game.falling[0].id;
     let bounds = game.falling[0].bounds();
     let cases: serde_json::Value = serde_json::from_str(include_str!(concat!(
