@@ -42,10 +42,10 @@ impl Game<'_> {
         id: i32,
         kind: &str,
         position: [f64; 3],
-        rotation: (f32, f32),
+        rotation: (f32, f32, f32),
         data: i32,
     ) -> bool {
-        let (yaw, pitch) = rotation;
+        let (yaw, pitch, head_yaw) = rotation;
         let id = id as u32;
         let at = Vec3::new(position[0], position[1], position[2]);
         let block = position.map(|v| v.floor() as i32);
@@ -99,7 +99,14 @@ impl Game<'_> {
             }
             self.boats.push(b);
         } else if kind == "minecraft:armor_stand" {
-            self.armor_stands.push(ArmorStand::new(id, at, yaw));
+            let mut stand = ArmorStand::new(id, at, yaw);
+            // LivingEntity.recreateFromPacket: both body samples seed from the
+            // packet's head yaw, independently of the packet's view yaw.
+            stand.body_yaw = head_yaw;
+            stand.previous_body_yaw = head_yaw;
+            stand.head_yaw = head_yaw;
+            stand.previous_head_yaw = head_yaw;
+            self.armor_stands.push(stand);
         } else if kind == "minecraft:item_frame" || kind == "minecraft:glow_item_frame" {
             self.item_frames.push(ItemFrame {
                 attachment_lifetime: Default::default(),
@@ -182,12 +189,15 @@ impl Game<'_> {
                     age: 0,
                     dimensions_override: None,
                     render_bounds_override: None,
+                    pickable_override: None,
                     fall_distance: 0.0,
                     payload_version: catalog.payload_version(type_slot),
                     payload_bytes: Vec::new(),
                     custom_name: None,
                     custom_name_visible: false,
                     mount: None,
+                    vehicle_order: 0,
+                    boarding_cooldown: 0,
                     attachment_lifetime: Default::default(),
                     base: Default::default(),
                 });
@@ -201,7 +211,7 @@ impl Game<'_> {
     fn remote_painting_variant(&self, id: i32) -> Option<super::paintings::Variant> {
         let r = self.remote.as_ref()?;
         let name = r.registries.name("minecraft:painting_variant", id)?;
-        self.painting_variants.get(name).cloned()
+        self.painting_variants().get(name).cloned()
     }
 
     /// `handleSetEntityData` for an object: what changes how it looks.
@@ -388,6 +398,12 @@ impl Game<'_> {
         let id = id as u32;
         // The boat the player drives turns here (isLocalInstanceAuthoritative).
         let driven = self.riding.filter(|&id| self.controls_boat(id));
+        use crate::game::entity::Entity as _;
+        let mut scene = horizon_client::collisions::SceneCollisions {
+            world: &self.world,
+            binding: self.collision,
+            subject: None,
+        };
         if let Some(i) = self.boats.iter().position(|b| b.id == id) {
             self.boats.update(i, |b| {
                 if Some(id) == driven {
@@ -397,12 +413,15 @@ impl Game<'_> {
                 // the target of the three-tick lerp (`tick_remote_objects`), not
                 // the boat's yaw at once.
                 let _ = yaw;
-                b.on_ground = on_ground;
+                b.set_ground_with_support(&mut scene, on_ground);
             });
-        } else if let Some(i) = self.carts.iter().position(|c| c.id == id)
-            && let Some(yaw) = yaw
-        {
-            self.carts.update(i, |c| c.yaw = yaw);
+        } else if let Some(i) = self.carts.iter().position(|c| c.id == id) {
+            self.carts.update(i, |c| {
+                if let Some(yaw) = yaw {
+                    c.yaw = yaw;
+                }
+                c.set_ground_with_support(&mut scene, on_ground);
+            });
         }
     }
 
@@ -588,6 +607,9 @@ impl Game<'_> {
         self.paintings.clear();
         self.orbs.clear();
         self.resident_entities.general.rows.clear();
+        // The next level gives its entities ids of its own.
+        *self.distant_mobs.get_mut() = Default::default();
+        *self.distant_entities.get_mut() = Default::default();
         // A new session's server owns the maps again: per-map mod data from the
         // previous one is not this server's, and the next server's packets own
         // what their ids name (`ClientLevel` starts over the same way).
@@ -690,5 +712,20 @@ mod tests {
         assert!((yaw - 370.0).abs() < 1e-3, "{yaw}");
         // No steps left: the yaw is left alone.
         assert_eq!(lerp_yaw_step(5.0, 90.0, 0), 5.0);
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_new_level_reusing_an_id_does_not_start_it_out_far() {
+        crate::game::native_entity_refs::tests::with_client_game(|game| {
+            let far = |game: &mut Game<'_>, blocks: f64| {
+                let far = game.distant_entities.get_mut();
+                far.is_far(7, blocks * blocks, 16)
+            };
+            assert!(far(game, 19.0));
+            assert!(far(game, 17.0), "stays far inside the margin");
+            game.clear_remote_objects();
+            assert!(!far(game, 17.0), "another entity's answer is gone");
+        });
     }
 }

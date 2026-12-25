@@ -14,7 +14,9 @@ use crate::permission::PermissionNode;
 /// `eco give <player:player> <amount:integer>`. Kinds: `word`, `text` (the
 /// rest of the line, last), `integer`, `number`, `boolean`, `player`, `players`,
 /// `entity`, `entities`, `item`, `block_pos`, `vec3` (a point, `Vec3Argument.vec3()`; delivered
-/// as `Vec3`), `id` (a free `namespace:path` identifier, delivered as that canonical string),
+/// as `Vec3`), `vec3_uncentered` (`Vec3Argument.vec3(false)`; delivered as `Vec3`), `vec2` (a
+/// two-axis point, `Vec2Argument.vec2()`; delivered as `Vec2`), `vec2_uncentered`
+/// (`Vec2Argument.vec2(false)`; delivered as `Vec2`), `id` (a free `namespace:path` identifier, delivered as that canonical string),
 /// `mod_id` (a loaded package id, delivered as a
 /// string), `resource:<registry>` (an id that registry holds, delivered as `Id`:
 /// `<kind:resource:minecraft:entity_type>`), `resource_or_tag:<registry>` (an id or `#tag` of
@@ -42,12 +44,15 @@ pub struct Command {
     pub level: u8,
     /// The plain text a player below the whole command's level is answered with, instead of
     /// vanilla's unknown command. `None` keeps vanilla's answer.
+    #[wire(since = 1, absent = None)]
     pub denied: Option<String>,
     /// Other root words that run this usage's command (`Command::alias`): each is registered as
     /// a usage of its own, the same words after the root.
+    #[wire(since = 3, absent = Vec::new())]
     pub aliases: Vec<String>,
     /// Whether the line is secret (`Command::secret_input`): the server never echoes it into its
     /// log.
+    #[wire(since = 3, absent = false)]
     pub secret: bool,
 }
 

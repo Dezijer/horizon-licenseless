@@ -39,13 +39,19 @@ fn oit_alpha_vertex(position: vec3<f32>, uv: vec2<f32>, layer: u32,
     @location(5) origin: vec4<f32>) -> OitAlphaWire {
     return oit_alpha_vertex(position, terrain_uv(uv, origin.w), layer, light, origin.xyz, origin.w);
 }
-@vertex fn vs_terrain_flat_oit_alpha(
-    @builtin(vertex_index) vertex: u32,
-    @location(0) position: vec3<f32>, @location(1) uv: vec2<u32>,
-    @location(2) layer: u32, @location(4) light: vec2<u32>
-) -> OitAlphaWire {
-    let origin = slot_origins[block_slots[vertex >> 6u]];
-    return oit_alpha_vertex(position, terrain_uv(uv, origin.w), layer, light, origin.xyz, origin.w);
+// The same through the arena page (`vs_section`, `vs_section_flat`).
+fn oit_section_alpha(c: ArenaCorner, origin: vec4<f32>) -> OitAlphaWire {
+    let i = corner_inputs(c);
+    return oit_alpha_vertex(i.position, terrain_uv(i.uv, origin.w), i.layer, i.light, origin.xyz,
+        origin.w);
+}
+@vertex fn vs_section_oit_alpha(@builtin(vertex_index) vertex: u32,
+    @location(5) origin: vec4<f32>) -> OitAlphaWire {
+    return oit_section_alpha(section_corner(vertex).c, origin);
+}
+@vertex fn vs_section_flat_oit_alpha(@builtin(vertex_index) vertex: u32) -> OitAlphaWire {
+    let s = section_corner(vertex);
+    return oit_section_alpha(s.c, slot_origins[block_slots[s.slot >> 6u]]);
 }
 // Alpha-only path for stages 1 and 2, which never read RGB.
 fn oit_terrain_alpha(in: OitAlphaWire) -> f32 {
@@ -98,6 +104,12 @@ struct OitFragment {
     // the next smaller value) keeps it, and culls anything behind it by a visible distance.
     if b.r <= 0.0 { discard; }
     return bitcast<f32>(bitcast<u32>(b.r) - 4u);
+}
+// Horizon: where the bounds stage kept no see-through fragment, the nearest depth, so the
+// weather's later stages fail the depth test there instead of shading and discarding.
+@fragment fn fs_oit_empty(@builtin(position) pos: vec4<f32>) -> @builtin(frag_depth) f32 {
+    if textureLoad(oit_bounds, vec2<i32>(pos.xy), 0).g != 0.0 { discard; }
+    return 1.0;
 }
 // The sum over the world, renormalized to the coverage the transform gives.
 @fragment fn fs_oit_composite(@builtin(position) pos: vec4<f32>) -> OitFragment {

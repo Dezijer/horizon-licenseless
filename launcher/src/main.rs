@@ -14,6 +14,7 @@ mod launcher_render;
 mod launcher_setup;
 mod widgets;
 pub(crate) use widgets::*;
+mod a11y;
 mod agents_page;
 mod blocks;
 mod build_mode;
@@ -51,6 +52,7 @@ mod glass_toast;
 mod glass_ui;
 mod glass_versions;
 mod glide;
+mod held_update_dialog;
 mod home;
 mod home_tabs;
 mod import_page;
@@ -98,6 +100,8 @@ mod shortcut_page;
 mod specimen;
 mod sticky;
 mod switch_page;
+#[cfg(test)]
+mod test_lock;
 mod theme;
 mod themes_page;
 mod titlebar;
@@ -107,6 +111,7 @@ mod while_playing;
 mod window_root;
 mod worlds_page;
 
+use glass_ui::CutStraight as _;
 use gpui::{
     actions, div, ease_out_quint, prelude::*, px, relative, size, Animation, AnimationExt,
     AnyElement, App, Bounds, ClickEvent, Context, Div, ElementId, FocusHandle, FontWeight, Hsla,
@@ -114,7 +119,7 @@ use gpui::{
     SharedString, Stateful, Subscription, Window, WindowBounds, WindowOptions,
 };
 use horizon_launcher::account::{self, Accounts, SignIn, SignInState};
-use horizon_launcher::backend::{self, Job, Msg, Release, Running, Settings, Updates};
+use horizon_launcher::backend::{self, Job, Msg, PlayFound, Release, Running, Settings, Updates};
 use horizon_launcher::build_import;
 use horizon_launcher::i18n::{self, tr, trf};
 use horizon_launcher::instances;
@@ -221,6 +226,9 @@ struct Crash {
     copied: bool,
     /// The game refused its folder leases before it started (exit 78): no game log exists.
     leases_refused: bool,
+    /// The game refused its prepared resources: the version to prepare again, and the instance
+    /// to start once that is done ("Prepare again").
+    prepare: Option<(String, Option<String>)>,
 }
 
 /// What the Prepare error's notice offers to do about it.
@@ -272,6 +280,8 @@ struct Launcher {
     /// How many times the page changed, for the page transition.
     switches: usize,
     content_scroll: Scrollbar,
+    /// The page's elastic edge past its top and end (`glide::Rubber`).
+    rubber: glide::Rubber,
     /// The instance sheet's body.
     sheet_scroll: Scrollbar,
     /// The top bar's page tabs, including their horizontal overflow controls.
@@ -368,8 +378,12 @@ struct Launcher {
     storage_revoke_error: Option<String>,
     /// The build asked for (its base and back-up choice) while the permission question is open:
     /// Allow resumes it, not a plain build.
-    native_consent_build: Option<(Option<String>, bool)>,
+    native_consent_build: Option<(Option<String>, native_mods::BackUp)>,
+    /// The native update whose mods change with it: builds of its instance on its base use them.
+    native_along: Option<native_build::Along>,
     disk_for: Vec<String>,
+    /// What the installed versions take together, a file they share counted once.
+    disk_total: u64,
     install_error: Option<(String, String)>,
     /// Import a game build (`build_import`, on the Versions page): whether one is being copied in,
     /// and why the last one failed.
@@ -388,6 +402,8 @@ struct Launcher {
     build_import_focus: FocusHandle,
     build_import_cancel_focus: FocusHandle,
     build_import_trust_focus: FocusHandle,
+    /// Instances held back from a newer build their mods don't load on (`held_update_dialog`).
+    held: held_update_dialog::Held,
     /// Native mods (`native_mods`, on the Mods page): the build's step while it runs, why it
     /// failed, and the warning before a build while it is open, with the mods it names.
     native_step: Option<String>,
@@ -396,7 +412,7 @@ struct Launcher {
     native_stopping: bool,
     /// A build waiting for its base version's preparation, or for an install of it, kept as it
     /// was started (#18659).
-    native_prepare_first: Option<native_mods::prepare_first::Waiting>,
+    native_prepare_first: Option<native_build::Pending>,
     /// Where the build under way is, for the card's stages and bar.
     native_progress: Option<native_mods::Progress>,
     /// The first build's one-time download (the compiler), in bytes; `None` once it is there.
@@ -410,6 +426,8 @@ struct Launcher {
     /// The mods that stopped the last build (`native_mods::Failed::Mods`): their rows say Failed,
     /// the others keep their own state.
     native_failed_mods: Vec<String>,
+    /// The unreadable mods a build was refused for, with their files: the card removes them.
+    native_unreadable: Vec<(String, std::path::PathBuf)>,
     /// Mods the last build would have switched off that worlds were saved with: the choice
     /// between staying and backing those worlds up first, shown with `native_error`.
     native_worlds: Option<native_mods::AtStake>,
@@ -418,6 +436,14 @@ struct Launcher {
     consent_error: Option<String>,
     /// The instance (id) the build under way, or the last one's error, is for.
     native_for: Option<String>,
+    /// The last build asked for (its instance id, its base when one was given or resolved,
+    /// and its back-up choice): Install for missing build tools resumes that build, not
+    /// the instance and version now selected.
+    native_failed_request: Option<(String, Option<String>, native_mods::BackUp)>,
+    /// The build-tools installation under way (`install_tools_button`): the build it resumes
+    /// when it ends. A build started meanwhile clears it, so its end then applies nothing
+    /// over that build.
+    native_tools_install: Option<(String, Option<String>, native_mods::BackUp)>,
     /// The native mods the build under way (or the last one) was given (`native_build.rs`).
     native_built_mods: Vec<String>,
     /// Where truncating texts were laid out, for their full-text hover labels (`glass_ui::cut`).
@@ -519,6 +545,8 @@ struct Launcher {
     /// The window's own focus, so Tab reaches the controls when nothing else has the keyboard.
     /// The palette (⌘K), while open (`glass_palette`).
     palette: Option<glass_palette::Palette>,
+    /// The palette just closed, drawn on while it eases out.
+    palette_leaving: Option<glass_palette::Palette>,
     /// The toast last drawn (`glass_toast`), by its number.
     toast_seen: Option<u64>,
     root_focus: FocusHandle,
@@ -530,8 +558,13 @@ struct Launcher {
     /// When page switches last checked every account's sign-in.
     auth_checked: Option<Instant>,
     sign_in_target: Option<account::Account>,
+    /// Why the restart the failed sign-in needs didn't happen.
+    sign_in_restart_failed: Option<String>,
     auth_busy: HashMap<String, u64>,
     auth_next: u64,
+    /// An ownership recheck Play asked for while another account job for its account was
+    /// running: run when that job ends, so the check is not lost ([`Launcher::recheck_ownership`]).
+    pending_recheck: Option<String>,
     sign_in: Option<SignIn>,
     sign_in_state: Option<SignInState>,
     /// What to say when the keychain doesn't keep sign-ins ([`account::no_keychain`]).
@@ -551,6 +584,10 @@ struct Launcher {
     pre_launch_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// Play was pressed on a version not prepared yet: it starts once this preparation ends well.
     play_when_prepared: Option<(String, String)>,
+    /// The version the launcher prepared again on its own after the game refused its resources.
+    /// Another such crash of it shows the crash notice with "Prepare again" instead, so a
+    /// preparation that can't help never loops.
+    auto_prepared: Option<String>,
     /// Join a friend: the code typed on the Play page, and the one the game
     /// starting now joins.
     friend_code: line_edit::LineEdit,
@@ -577,6 +614,10 @@ struct Launcher {
     proxy_input: line_edit::LineEdit,
     proxy_focused: bool,
     proxy_focus: FocusHandle,
+    cert_input: line_edit::LineEdit,
+    cert_focused: bool,
+    cert_error: Option<String>,
+    cert_focus: FocusHandle,
     /// Opt-in data collection: the player's answer and Settings' section (`collection`).
     collection: collection::Collection,
     /// Settings' "Connect an AI agent" (`agents_page`).
@@ -595,11 +636,13 @@ struct Launcher {
     install_started: Option<Instant>,
     prepare_started: Option<Instant>,
     /// The version the preparation under way is for: its end checks that one is ready.
-    prepare_tag: Option<String>,
+    prepare_job: Option<backend::prepare_job::Preparation>,
     /// The download under way as first seen (when, files done), for the time left.
     download_seen: Option<(Instant, usize)>,
     /// The tab open under Home's hero (`home_tabs.rs`).
     home_tab: home_tabs::HomeTab,
+    /// The open Mods project was reached from Home's Installed mods tab.
+    mods_back_home: bool,
     /// Home's Play or folder menu, while open (glass look).
     home_menu: glass_home::HomeMenu,
     /// Whether the pointer is over Home's folder button, which then shows its ⋯.
@@ -619,6 +662,14 @@ struct Launcher {
     /// Modrinth projects' icon URLs (`instance_mods.rs`).
     project_icons: instance_mods::ProjectIcons,
     play_pressed: Option<Instant>,
+    /// When the game's process was spawned, until its first frame (`launcher.play.spawn_to_frame_ms`).
+    play_spawned: Option<Instant>,
+    /// A Play stopped the registry update: it runs again once the game exits.
+    registry_after_exit: bool,
+    /// The wall clock at the last message drain: a jump says the computer slept.
+    drained_at: std::time::SystemTime,
+    /// The last check whether a token is due for its renewal ahead of time.
+    renew_checked: Option<Instant>,
     /// The step the start in progress said last (`play_step`).
     play_step: play_step::PlayStep,
     /// `horizon-launcher benchmark` started this window to measure it.
@@ -661,6 +712,11 @@ struct Launcher {
     game_packs: packs_page::Packs,
     /// The games' answers about their shader API seen so far (`game_shader_api::answers`).
     shader_answers: u64,
+    /// `native_status::answers` when last drawn: native mod files a worker found changed.
+    native_answers: u64,
+    /// Whether the sign-ins were read again after the keychain answered late
+    /// ([`Self::read_after_late_keychain`]).
+    late_keychain_read: bool,
     world_packs: datapacks_page::WorldPacks,
     export: Option<export_page::ExportPanel>,
     launch: Option<launch_page::LaunchPanel>,
@@ -691,14 +747,17 @@ struct Launcher {
 
 actions!(horizon_launcher, [Quit, CloseWindow]);
 
-/// What closing the last window does: stop the servers this launcher started, send the telemetry,
-/// exit. A game that is running keeps running. Cmd+Q goes through here too.
+/// What closing the last window does: stop a start whose game isn't running yet and the servers
+/// this launcher started, send the telemetry, exit. A game that is running keeps running. Cmd+Q
+/// goes through here too.
 fn shut_down(cx: &mut App) {
-    servers_page::stop_on_quit();
+    play_step::stop_on_quit();
+    backend::prepare_job::stop_on_quit();
+    internet::stop_on_quit();
     telemetry::send_before_exit();
     // A downloaded launcher update goes in once this process has exited; the game keeps running.
     horizon_launcher::update_handoff::on_close();
-    cx.quit()
+    internet::quit(cx)
 }
 
 /// The macOS shortcuts: Cmd+Q quits, Cmd+W closes the window.
@@ -1110,6 +1169,7 @@ mod tests {
             group: None,
             version: None,
             channel: Channel::Nightly,
+            held: Default::default(),
             native_profile: Default::default(),
             played: Duration::ZERO,
             last_played: None,

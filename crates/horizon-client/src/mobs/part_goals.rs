@@ -26,6 +26,8 @@ use mod_api::{
 pub trait GoalHost {
     /// The handles' epoch: a handle of an earlier world refuses.
     fn epoch(&self) -> Option<WorldEpoch>;
+    /// The attacker's record before resolving the victim, who may be on loan to this tick.
+    fn last_hurt_mob_record(&self, living: mod_api::LivingRef) -> Option<(u32, i32)>;
     /// Whether a merchant lent to this tick remains available to server hooks.
     fn merchant_is_live(&self, mob: &Mob) -> bool;
     /// Read the current offers, including a guest's more recent trade session.
@@ -70,6 +72,7 @@ pub trait GoalHost {
         level: mod_api::LevelRef,
         from: [f64; 3],
         to: [f64; 3],
+        fluids: mod_api::ClipFluid,
     ) -> Option<mod_api::ClipHit>;
     /// Tags of a mob currently lent to the tick.
     fn mob_tags(&self, mob: &Mob) -> Option<Vec<String>>;
@@ -97,13 +100,13 @@ pub trait GoalHost {
         actor: &Mob,
         world: &MobWorld<'_>,
     ) -> Option<bool>;
-    /// Run `goal`'s `op` on the mob in hand with the tick's `MobWorld`, naming
+    /// Run `goal`'s `op` on the mob in hand with the tick's context, naming
     /// `mod_id`'s `part` in a panic. None where this side runs no mod goals.
     fn run_goal(
         &self,
         goal: &mut Box<dyn mod_api::Goal>,
         m: &mut Mob,
-        w: &MobWorld<'_>,
+        cx: &mut Cx<'_, '_, '_>,
         op: GoalOp,
         mod_id: &'static str,
         part: &'static str,
@@ -248,7 +251,7 @@ impl ModGoal {
     fn run(&mut self, m: &mut Mob, cx: &mut Cx, op: GoalOp) -> Option<bool> {
         let goal = self.goal.as_mut()?;
         cx.w.goal_host?
-            .run_goal(goal, m, cx.w, op, self.mod_id, self.part)
+            .run_goal(goal, m, cx, op, self.mod_id, self.part)
     }
 }
 

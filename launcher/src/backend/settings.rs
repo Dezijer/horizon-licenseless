@@ -97,6 +97,10 @@ pub struct Settings {
     /// means yes; removing the entry stores `false`, so it doesn't come back on the next start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desktop_entry: Option<bool>,
+    /// macOS: whether the launcher keeps its command line tool on the PATH (`cli_path`). Unset
+    /// means yes; taking it away stores `false`, so it isn't linked again on the next start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_path: Option<bool>,
     /// Extra arguments for the game's command line, as one line (see [`split_args`]). Empty by
     /// default. Appended after the launcher's own arguments, so they can add to or override them.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -106,6 +110,8 @@ pub struct Settings {
     /// Unset means none: the environment's `HTTPS_PROXY` and `HTTP_PROXY` apply instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_cert_path: Option<String>,
     /// Only read to move an old light appearance to the Taiga theme (`parse`): always dark now,
     /// a theme being one look.
     #[serde(default)]
@@ -128,11 +134,11 @@ pub struct Settings {
     /// one now (the owner gate's screen).
     #[serde(default)]
     pub owner_notice_seen: bool,
-    /// Seconds a partner banner (the sidebar's card or the Servers page's banner) has been on
-    /// screen, over every start, up to `partner::SEEN_BEFORE_HIDE`: only then can the player hide it.
+    /// Seconds elapsed over every start, up to `partner::SEEN_BEFORE_HIDE`: only then can the
+    /// player hide the Servers page's partner banner.
     #[serde(default)]
     pub partner_seen_secs: u64,
-    /// The player hid a partner banner: the sidebar's card and the Servers page's banner are both gone for good.
+    /// The player hid the Servers page's partner banner for good.
     #[serde(default)]
     pub partner_hidden: bool,
     /// What the window does while the game runs. Stays by default.
@@ -194,6 +200,9 @@ pub struct Settings {
     /// move even when the system asks for less.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reduce_motion: Option<bool>,
+    /// A hosted server's port is opened on the router by itself while it runs (`router_port`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub router_port: bool,
 }
 
 /// Writes `bytes` to `path`, owner-only on Unix (`0600`): `settings.json` can hold a proxy's
@@ -568,6 +577,7 @@ impl Settings {
             drop_bad::<bool>(fields, "show_outdated_versions");
             drop_bad::<Option<usize>>(fields, "keep_versions");
             drop_bad::<Option<bool>>(fields, "desktop_entry");
+            drop_bad::<Option<bool>>(fields, "cli_path");
             drop_bad::<String>(fields, "game_args");
             drop_bad::<Option<String>>(fields, "proxy");
             drop_bad::<bool>(fields, "ping_notice_seen");
@@ -578,6 +588,7 @@ impl Settings {
             drop_bad::<bool>(fields, "partner_hidden");
             drop_bad::<Option<String>>(fields, "theme");
             drop_bad::<Option<bool>>(fields, "performance");
+            drop_bad::<bool>(fields, "router_port");
             drop_bad::<Option<String>>(fields, "background");
             drop_bad::<Option<bool>>(fields, "mods_auto_update");
             drop_bad::<Option<u64>>(fields, "native_mods_allowed_at");
@@ -619,6 +630,10 @@ impl Settings {
     /// Whether the launcher keeps its entry in the applications menu (Linux).
     pub fn desktop_entry(&self) -> bool {
         self.desktop_entry.unwrap_or(true)
+    }
+    /// Whether the launcher keeps its command line tool on the PATH (macOS).
+    pub fn cli_path(&self) -> bool {
+        self.cli_path.unwrap_or(true)
     }
     /// The window's language: the one picked, else the system's.
     pub fn language(&self) -> crate::i18n::Language {
@@ -681,6 +696,26 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_router_port_switch_is_off_until_turned_on_and_kept_when_saved() {
+        assert!(!Settings::parse("{}").router_port);
+        assert!(!Settings::parse("not json").router_port);
+        let on = Settings::parse(r#"{"router_port": true, "keep_versions": 3}"#);
+        assert!(on.router_port);
+        // A mistyped switch is off, and loses no other setting.
+        let bad = Settings::parse(r#"{"router_port": "yes", "keep_versions": 3}"#);
+        assert!(!bad.router_port);
+        assert_eq!(bad.keep_versions, Some(3));
+        let saved = serde_json::to_value(&on).unwrap();
+        assert_eq!(saved["router_port"], true);
+        assert_eq!(saved["keep_versions"], 3);
+        // Off is the default, and nothing is written for it.
+        assert!(serde_json::to_value(Settings::default())
+            .unwrap()
+            .get("router_port")
+            .is_none());
+    }
 
     fn with_consents(allowed: bool, consents: &[(&str, &str)]) -> Settings {
         let mut native_mod_consents: std::collections::BTreeMap<

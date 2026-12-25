@@ -136,6 +136,9 @@ impl Game<'_> {
     ) -> Result<()> {
         let saves = std::env::current_dir()?.join("saves");
         if refuses_missing_save(&saves, folder, existing_only) {
+            if let Some(title) = self.title.as_mut() {
+                title.take_safe_mode(folder);
+            }
             log::warn!("Horizon: \"{folder}\" is no longer a save; nothing opened");
             return Ok(());
         }
@@ -158,18 +161,19 @@ impl Game<'_> {
         })? {
             return Ok(());
         }
-        // A world saved with mods that are not loaded now asks first (arismoko/horizon#3856), unless the player
-        // already chose to open it anyway; the question reads the world and writes nothing.
+        // A world saved with mods that are not loaded now, or at other versions, asks first
+        // (arismoko/horizon#3856), unless the player already chose to open it anyway; the
+        // question reads the world and writes nothing.
         if create.is_none() {
             let dir = std::env::current_dir()?.join("saves").join(folder);
             if !level_mods::is_confirmed(&dir) {
-                let missing = self.ask_missing_mods(&dir);
-                if !missing.is_empty() {
+                let problems = self.ask_missing_mods(&dir);
+                if !problems.is_empty() {
                     if let Some(title) = self.title.as_mut() {
-                        title.ask_missing_mods(folder, missing);
+                        title.ask_missing_mods(folder, problems);
                         return Ok(());
                     }
-                    for m in &missing {
+                    for m in &problems {
                         log::warn!("Horizon: {}", level_mods::describe(m));
                     }
                 }
@@ -319,6 +323,7 @@ impl Game<'_> {
         self.spectated_camera_last.set(None);
         // Mod screens' living scenes go with the world their entities were copied from.
         self.live_scenes.get_mut().clear();
+        self.scene_world_cache.get_mut().clear();
         if self.external_server() {
             return self.leave_server(None);
         }

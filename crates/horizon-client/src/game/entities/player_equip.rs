@@ -156,12 +156,17 @@ impl Game<'_> {
                 amount,
                 operation: op,
                 slot: group,
+                coverage,
             } in horizon_client::item_attributes::attribute_modifiers(stack, world_items!(self))
                 .iter()
             {
                 // The attack code still reads the held item's attack damage and
                 // speed directly; the map copy is what `/attribute` reports.
-                if !horizon_client::living_attributes::modifier_applies(group, slot) {
+                if !horizon_client::living_attributes::modifier_applies_covered(
+                    group,
+                    coverage.as_ref(),
+                    slot,
+                ) {
                     continue;
                 }
                 if player
@@ -174,6 +179,27 @@ impl Game<'_> {
         }
         let _ = player.clamp_health_to_max();
         self.apply_enchantment_attributes();
+    }
+    /// The equipment's, enchantments' and effects' modifiers on a body that
+    /// has none of them yet.
+    pub(in crate::game) fn equip_new_body(&mut self) {
+        let absorption = self.new_body_absorption();
+        self.apply_equipment();
+        self.potions.applied.clear();
+        self.apply_effect_status();
+        self.settle_new_body_absorption(absorption);
+    }
+    /// The golden hearts a new body was loaded with, read before its first
+    /// modifiers go on: each batch cuts them to a maximum that lacks the rest.
+    pub(in crate::game) fn new_body_absorption(&self) -> f32 {
+        self.player.as_ref().map_or(0.0, |p| p.health.absorption())
+    }
+    /// Those hearts again, within the maximum all the modifiers make.
+    pub(in crate::game) fn settle_new_body_absorption(&mut self, absorption: f32) {
+        if let Some(player) = self.player.as_mut() {
+            let _ = player.internal_set_absorption(absorption);
+            let _ = player.clamp_health_to_max();
+        }
     }
 }
 

@@ -66,8 +66,9 @@ impl Game<'_> {
         if kind == "minecraft:experience_orb" {
             // Its value (ExperienceOrb.DATA_VALUE) follows in SetEntityData.
             self.orbs.retain(|o| o.id != id as u32);
-            self.orbs
-                .push(ExperienceOrb::new(id as u32, at, Vec3::ZERO, 1));
+            let mut orb = ExperienceOrb::new(id as u32, at, Vec3::ZERO, 1);
+            orb.rotation = [yaw, pitch];
+            self.orbs.push(orb);
         }
         if let Some(t) = mob_type {
             // The window's copy of the server's mob: no mod part goals —
@@ -82,10 +83,19 @@ impl Game<'_> {
         }
         if let Some(r) = self.remote.as_mut() {
             r.forget_interpolation(id);
+            r.discarded.remove(&id);
             if kind == "minecraft:item" {
-                r.pending_items.insert(id, (position, Vec3::ZERO));
+                r.pending_items.insert(
+                    id,
+                    super::entity_updates::PendingItem {
+                        position,
+                        velocity: Vec3::ZERO,
+                        no_gravity: false,
+                    },
+                );
             }
 
+            r.glowing.remove(&id);
             r.entities.insert(
                 id,
                 Tracked {
@@ -94,7 +104,11 @@ impl Game<'_> {
                     position,
                     codec_base: position,
                     silent: false,
+                    spawn_data: 0,
                     vehicle: None,
+                    pose: mod_api::Pose::Standing,
+                    size_answer: None,
+                    tick_count: 0,
                 },
             );
         }
@@ -125,12 +139,15 @@ impl Game<'_> {
                     age: 0,
                     dimensions_override: None,
                     render_bounds_override: None,
+                    pickable_override: None,
                     fall_distance: 0.0,
                     payload_version: 0,
                     payload_bytes: Vec::new(),
                     custom_name: None,
                     custom_name_visible: false,
                     mount: None,
+                    vehicle_order: 0,
+                    boarding_cooldown: 0,
                     attachment_lifetime: Default::default(),
                     base: Default::default(),
                 });
@@ -152,13 +169,17 @@ impl Game<'_> {
         // tick_remote_dragon eases to the server's moves through `lerps`. Its
         // copy in the mob list draws nothing: given the move, it kept the
         // dragon where it spawned (arismoko/horizon#2083).
-        let dragon = self.dragon.as_ref().is_some_and(|d| d.id as i32 == id);
+        let dragon = self.dragon.get(id as u32).is_some();
         // Its own list, when the tracked kind names one of the four below:
         // their moves then skip every other kind's list (and their own scan
         // is indexed), instead of walking projectiles, tridents and rockets
         // of thousands of falling blocks first (#13007). A miss still falls
         // through to the searches below, as before.
+        use crate::game::entity::Entity as _;
         let own_kind = self.tracked_entity_kind(id);
+        if own_kind == TrackedKind::Discarded {
+            return;
+        }
         // handleMoveEntity and handleEntityPositionSync updated the codec
         // base already. Neither changes a driver's pose, ground or handler.
         if self.riding == Some(id as u32)
@@ -167,10 +188,13 @@ impl Game<'_> {
         {
             return;
         }
-        let mob = self
-            .mob_index
-            .get_mut(&mut self.mobs, id as u32)
-            .filter(|_| !dragon);
+        let mob_at = self.remote_mob_slot(id).filter(|_| !dragon);
+        let mut scene = horizon_client::collisions::SceneCollisions {
+            world: &self.world,
+            binding: self.collision,
+            subject: None,
+        };
+        let mob = mob_at.map(|i| &mut self.mobs[i]);
         let tracked = self
             .remote
             .as_ref()
@@ -217,9 +241,15 @@ impl Game<'_> {
                     yaw: m.yaw,
                     pitch: m.head_pitch,
                 };
+                let pace = interpolation_pace(r.session.server_version());
                 let handler = r.stepped.entry(id).or_insert_with(|| {
-                    let interval = horizon_client::lan::tracking::settings(&m.kind.id).1;
-                    SteppedInterpolation::new(interval as i32)
+                    let interval = horizon_client::lan::tracking::settings(&m.kind.id).1 as i32;
+                    let handler = SteppedInterpolation::paced(interval, pace);
+                    if &*m.kind.id == "minecraft:player" {
+                        handler.over(3)
+                    } else {
+                        handler
+                    }
                 });
                 if let Some(at) = stepped_move(handler, packet, entity, position, path, rotation) {
                     // snapTo: setOldPosAndRot too.
@@ -239,10 +269,11 @@ impl Game<'_> {
                     yaw: a.yaw,
                     pitch: 0.0,
                 };
+                let pace = interpolation_pace(r.session.server_version());
                 let handler = r.stepped.entry(id).or_insert_with(|| {
                     let interval =
                         horizon_client::lan::tracking::settings("minecraft:armor_stand").1;
-                    SteppedInterpolation::new(interval as i32)
+                    SteppedInterpolation::paced(interval as i32, pace)
                 });
                 if let Some(at) = stepped_move(handler, packet, entity, position, path, rotation) {
                     a.snap(
@@ -272,7 +303,7 @@ impl Game<'_> {
                         {
                             self.dropped.update(i, |d| {
                                 d.set_position(at);
-                                d.on_ground = on_ground;
+                                d.set_ground_with_support(&mut scene, on_ground);
                             });
                             return;
                         }
@@ -280,7 +311,10 @@ impl Game<'_> {
                     TrackedKind::FallingBlock => {
                         if let Some(i) = self.falling_index.find(&self.falling, |f| f.id, id as u32)
                         {
-                            self.falling.update(i, |f| f.position = at);
+                            self.falling.update(i, |f| {
+                                f.position = at;
+                                f.set_ground_with_support(&mut scene, on_ground);
+                            });
                             return;
                         }
                     }
@@ -288,14 +322,15 @@ impl Game<'_> {
                         if let Some(i) = self.tnt_index.find(&self.tnts, |t| t.id, id as u32) {
                             self.tnts.update(i, |t| {
                                 t.position = at;
-                                t.on_ground = on_ground;
+                                t.set_ground_with_support(&mut scene, on_ground);
                             });
                             return;
                         }
                     }
                     TrackedKind::ExperienceOrb => {
                         if let Some(i) = self.orb_index.find(&self.orbs, |o| o.id, id as u32) {
-                            self.orbs.update(i, |o| o.on_ground = on_ground);
+                            self.orbs
+                                .update(i, |o| o.set_ground_with_support(&mut scene, on_ground));
                             r.lerps.insert(
                                 id,
                                 Lerp {
@@ -307,7 +342,7 @@ impl Game<'_> {
                             return;
                         }
                     }
-                    TrackedKind::Other => {}
+                    TrackedKind::Other | TrackedKind::Discarded => {}
                 }
             }
             // Projectiles keep Entity's NO_OP InterpolationHandler too: the
@@ -329,6 +364,7 @@ impl Game<'_> {
                         p.yaw = yaw;
                         p.pitch = pitch;
                     }
+                    p.set_ground_with_support(&mut scene, on_ground);
                 });
                 return;
             }
@@ -361,17 +397,19 @@ impl Game<'_> {
                     t.yaw = yaw;
                     t.pitch = pitch;
                 }
+                t.set_ground_with_support(&mut scene, on_ground);
                 return;
             }
             // So does a firework rocket: its own tick flies it on.
-            if path.is_some()
-                && let Some(f) = self.rockets.iter_mut().find(|f| f.id == id as u32)
-            {
-                f.position = Vec3::new(position[0], position[1], position[2]);
+            if let Some(f) = self.rockets.iter_mut().find(|f| f.id == id as u32) {
+                if path.is_some() {
+                    f.position = Vec3::new(position[0], position[1], position[2]);
+                }
+                f.set_ground_with_support(&mut scene, on_ground);
                 return;
             }
             if let Some(p) = r.pending_items.get_mut(&id) {
-                p.0 = position;
+                p.position = position;
             }
             // ItemEntity, FallingBlockEntity and PrimedTnt keep Entity's
             // NO_OP InterpolationHandler: moveOrInterpolateTo puts them there
@@ -380,16 +418,19 @@ impl Game<'_> {
             let at = Vec3::new(position[0], position[1], position[2]);
             if let Some(d) = self.dropped.iter_mut().find(|d| d.id == id as u32) {
                 d.set_position(at);
-                d.on_ground = on_ground;
+                d.set_ground_with_support(&mut scene, on_ground);
                 return;
             }
             if let Some(i) = self.falling.iter().rposition(|f| f.id == id as u32) {
-                self.falling.update(i, |f| f.position = at);
+                self.falling.update(i, |f| {
+                    f.position = at;
+                    f.set_ground_with_support(&mut scene, on_ground);
+                });
                 return;
             }
             if let Some(t) = self.tnts.iter_mut().rev().find(|t| t.id == id as u32) {
                 t.position = at;
-                t.on_ground = on_ground;
+                t.set_ground_with_support(&mut scene, on_ground);
                 return;
             }
             // ExperienceOrb.createInterpolationHandler is a
@@ -397,7 +438,7 @@ impl Game<'_> {
             // ticks (`tick_remote_entities`), while `ExperienceOrb.tick` keeps
             // moving it.
             if let Some(o) = self.orbs.iter_mut().find(|o| o.id == id as u32) {
-                o.on_ground = on_ground;
+                o.set_ground_with_support(&mut scene, on_ground);
                 r.lerps.insert(
                     id,
                     Lerp {
@@ -440,6 +481,7 @@ impl Game<'_> {
                 // AbstractInterpolationHandler.interpolateTo: without a
                 // rotation, the one it was heading for.
                 let rotation = rotation.or_else(|| r.lerps.get(&id).and_then(|l| l.rotation));
+                r.general_entities.set_on_ground(id, on_ground);
                 r.lerps.insert(
                     id,
                     Lerp {

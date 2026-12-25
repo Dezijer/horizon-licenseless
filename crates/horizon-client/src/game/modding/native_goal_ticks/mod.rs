@@ -42,6 +42,37 @@ pub(super) struct GoalCx<'a, 'w> {
     m: &'a mut Mob,
     w: &'a MobWorld<'w>,
     host: &'a dyn Host,
+    /// Where a goal's blow goes; None for a view that only reads.
+    blows: Option<&'a mut dyn Blows>,
+}
+
+/// The mob tick's own [`mobs::goals::Cx`], for `GoalContext::attack`.
+trait Blows {
+    fn strike(&mut self, m: &mut Mob, who: Who);
+}
+impl Blows for mobs::goals::Cx<'_, '_, '_> {
+    fn strike(&mut self, m: &mut Mob, who: Who) {
+        mobs::ai::do_hurt_target_any(m, who, self);
+    }
+}
+
+impl Game<'_> {
+    /// [`mod_api::GoalContext::set_target`] for a caller outside a goal: the
+    /// same target rules, events and refusals, over the mob's tick.
+    pub(in crate::game) fn set_mob_target(
+        &self,
+        m: &mut Mob,
+        w: &MobWorld<'_>,
+        target: Option<LivingRef>,
+    ) -> bool {
+        GoalCx {
+            m,
+            w,
+            host: self,
+            blows: None,
+        }
+        .set_target(target)
+    }
 }
 
 /// What a handle names in the goal view: the ticking mob itself, the player
@@ -84,10 +115,8 @@ impl GoalCx<'_, '_> {
         {
             return Some(Resolved::Player);
         }
-        if let Some((dragon, info)) = self.w.dragon
-            && dragon == id
-        {
-            return Some(Resolved::Dragon(info));
+        if let Some((_, info)) = self.w.dragons.iter().find(|d| d.0 == id) {
+            return Some(Resolved::Dragon(*info));
         }
         if let Some(mobs) = self.w.live_mobs {
             // When the tick has a live view, it is authoritative. Falling
@@ -372,6 +401,82 @@ impl GoalCx<'_, '_> {
             Resolved::Unavailable => None,
         }
     }
+
+    /// `target` as the tick names it, when the mob may target it: the write handle's rules
+    /// (`asValidTarget`, `canAttack`) over the tick's view.
+    fn valid_who(&self, target: LivingRef) -> Option<Who> {
+        match self.resolve(target.entity()) {
+            Some(Resolved::Own) => {
+                // The write handle applies its rules to any target, the
+                // mob itself included: the same facts, from the mob in
+                // hand.
+                if !self.m.valid_target(
+                    self.w,
+                    &mobs::goals::TargetFacts::Mob {
+                        id: self.m.id,
+                        species: self.m.species(),
+                        alive: self.m.alive(),
+                        invulnerable: self.m.invulnerable_flag,
+                        baby: self.m.is_baby(),
+                    },
+                ) {
+                    return None;
+                }
+                Some(Who::Mob(self.m.id))
+            }
+            Some(Resolved::Player) => {
+                // The write handle's player rules over the tick's view,
+                // through the same valid-target rule set (arismoko/horizon#1175).
+                let p = self.w.selected_player()?;
+                if !self.m.valid_target(
+                    self.w,
+                    &mobs::goals::TargetFacts::Player {
+                        alive: p.alive,
+                        invulnerable: p.invulnerable,
+                        creative: p.creative,
+                        spectator: p.spectator,
+                        uuid: p.uuid,
+                    },
+                ) {
+                    return None;
+                }
+                Some(Who::Player)
+            }
+            Some(Resolved::Seen(seen)) => {
+                // `asValidTarget` over the snapshot's facts of the target,
+                // the same rule set the write handle asks.
+                if !self.m.valid_target(
+                    self.w,
+                    &mobs::goals::TargetFacts::Mob {
+                        id: seen.id,
+                        species: seen.species,
+                        alive: seen.alive,
+                        invulnerable: seen.invulnerable,
+                        baby: seen.baby,
+                    },
+                ) {
+                    return None;
+                }
+                Some(Who::Mob(seen.id))
+            }
+            Some(Resolved::Live(mob)) => {
+                if !self.m.valid_target(
+                    self.w,
+                    &mobs::goals::TargetFacts::Mob {
+                        id: mob.id,
+                        species: mob.species(),
+                        alive: mob.alive(),
+                        invulnerable: mob.invulnerable_flag,
+                        baby: mob.is_baby(),
+                    },
+                ) {
+                    return None;
+                }
+                Some(Who::Mob(mob.id))
+            }
+            Some(Resolved::Dragon(_) | Resolved::Unavailable) | None => None,
+        }
+    }
 }
 
 impl GoalCxBackend for GoalCx<'_, '_> {
@@ -430,78 +535,9 @@ impl GoalCxBackend for GoalCx<'_, '_> {
         }
         let who = match target {
             None => None,
-            Some(living) => match self.resolve(living.entity()) {
-                Some(Resolved::Own) => {
-                    // The write handle applies its rules to any target, the
-                    // mob itself included: the same facts, from the mob in
-                    // hand.
-                    if !self.m.valid_target(
-                        self.w,
-                        &mobs::goals::TargetFacts::Mob {
-                            id: self.m.id,
-                            species: self.m.species(),
-                            alive: self.m.alive(),
-                            invulnerable: self.m.invulnerable_flag,
-                            baby: self.m.is_baby(),
-                        },
-                    ) {
-                        return false;
-                    }
-                    Some(Who::Mob(self.m.id))
-                }
-                Some(Resolved::Player) => {
-                    // The write handle's player rules over the tick's view,
-                    // through the same valid-target rule set (arismoko/horizon#1175).
-                    let Some(p) = self.w.selected_player() else {
-                        return false;
-                    };
-                    if !self.m.valid_target(
-                        self.w,
-                        &mobs::goals::TargetFacts::Player {
-                            alive: p.alive,
-                            invulnerable: p.invulnerable,
-                            creative: p.creative,
-                            spectator: p.spectator,
-                            uuid: p.uuid,
-                        },
-                    ) {
-                        return false;
-                    }
-                    Some(Who::Player)
-                }
-                Some(Resolved::Seen(seen)) => {
-                    // `asValidTarget` over the snapshot's facts of the target,
-                    // the same rule set the write handle asks.
-                    if !self.m.valid_target(
-                        self.w,
-                        &mobs::goals::TargetFacts::Mob {
-                            id: seen.id,
-                            species: seen.species,
-                            alive: seen.alive,
-                            invulnerable: seen.invulnerable,
-                            baby: seen.baby,
-                        },
-                    ) {
-                        return false;
-                    }
-                    Some(Who::Mob(seen.id))
-                }
-                Some(Resolved::Live(mob)) => {
-                    if !self.m.valid_target(
-                        self.w,
-                        &mobs::goals::TargetFacts::Mob {
-                            id: mob.id,
-                            species: mob.species(),
-                            alive: mob.alive(),
-                            invulnerable: mob.invulnerable_flag,
-                            baby: mob.is_baby(),
-                        },
-                    ) {
-                        return false;
-                    }
-                    Some(Who::Mob(mob.id))
-                }
-                Some(Resolved::Dragon(_) | Resolved::Unavailable) | None => return false,
+            Some(target) => match self.valid_who(target) {
+                Some(who) => Some(who),
+                None => return false,
             },
         };
         matches!(
@@ -542,6 +578,20 @@ impl GoalCxBackend for GoalCx<'_, '_> {
             return false;
         }
         self.m.velocity = Vec3::new(next[0], next[1], next[2]);
+        true
+    }
+
+    fn attack(&mut self, target: LivingRef) -> bool {
+        let Some(who) = self.valid_who(target) else {
+            return false;
+        };
+        let Some(blows) = self.blows.as_deref_mut() else {
+            return false;
+        };
+        if self.m.removed || matches!(who, Who::Mob(id) if id == self.m.id) {
+            return false;
+        }
+        blows.strike(self.m, who);
         true
     }
 }
@@ -612,6 +662,10 @@ impl mobs::part_goals::GoalHost for Game<'_> {
         self.native_lifecycle.epoch()
     }
 
+    fn last_hurt_mob_record(&self, living: LivingRef) -> Option<(u32, i32)> {
+        self.native_last_hurt_mob(living)
+    }
+
     fn merchant_is_live(&self, mob: &Mob) -> bool {
         self.is_logical_server() && !mob.removed
     }
@@ -666,6 +720,7 @@ impl mobs::part_goals::GoalHost for Game<'_> {
         level: mod_api::LevelRef,
         from: [f64; 3],
         to: [f64; 3],
+        fluids: mod_api::ClipFluid,
     ) -> Option<mod_api::ClipHit> {
         let (context, subject) = mob.clip_context();
         let outcome = self.clip_with_context(
@@ -673,7 +728,7 @@ impl mobs::part_goals::GoalHost for Game<'_> {
             from,
             to,
             mod_api::ClipBlock::Outline,
-            mod_api::ClipFluid::None,
+            fluids,
             (context, Some(subject)),
         );
         Self::clip_outcome_to_legacy_hit(outcome, from, to)
@@ -840,7 +895,7 @@ impl mobs::part_goals::GoalHost for Game<'_> {
         &self,
         goal: &mut Box<dyn mod_api::Goal>,
         m: &mut Mob,
-        w: &MobWorld<'_>,
+        cx: &mut mobs::goals::Cx<'_, '_, '_>,
         op: GoalOp,
         mod_id: &'static str,
         part: &'static str,
@@ -852,7 +907,12 @@ impl mobs::part_goals::GoalHost for Game<'_> {
             GoalOp::Stop => "goal_stop",
             GoalOp::Tick => "goal_tick",
         };
-        let mut gcx = GoalCx { m, w, host: self };
+        let mut gcx = GoalCx {
+            m,
+            w: cx.w,
+            host: self,
+            blows: Some(cx),
+        };
         let mut context = mod_api::GoalContext::new(&mut gcx);
         let _guard = enter_native_mod(ModCall {
             id: mod_id,
@@ -895,7 +955,12 @@ impl mobs::part_goals::GoalHost for Game<'_> {
         };
         // The same view a goal runs on (arismoko/horizon#824): one boundary, the brain's
         // memories typed on top.
-        let mut gcx = GoalCx { m, w, host: self };
+        let mut gcx = GoalCx {
+            m,
+            w,
+            host: self,
+            blows: None,
+        };
         let mut context = mod_api::BehaviorCx::new(&mut gcx);
         let _guard = enter_native_mod(ModCall {
             id: mod_id,
@@ -948,6 +1013,7 @@ impl Game<'_> {
             m: mob,
             w: &world,
             host: self,
+            blows: None,
         };
         super::native_hooks::NativeHookHost { host: &context }
             .native_mob_despawn(dimension, entity, kind, pos, result);
@@ -984,6 +1050,7 @@ impl Game<'_> {
             m: mob,
             w: world,
             host: self,
+            blows: None,
         };
         let mut new_target = original;
         let mut cancel = false;

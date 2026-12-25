@@ -11,6 +11,7 @@ use selector_metadata::hurt_sound_for;
 mod attack_target;
 mod break_prediction;
 mod fall_sound;
+mod general;
 mod interaction_actions;
 mod interaction_prediction;
 mod level_format;
@@ -21,11 +22,13 @@ mod use_item;
 mod block_entity_data;
 #[cfg(test)]
 mod block_entity_data_tests;
+mod chunk_cache;
 use super::raw_backlog::Received;
 use super::remote_chunks::{ChunkDecoder, ChunkFormat, Ingress, Next};
 use super::render_tick::{mob_tracking_body, player_tracking_body};
 use super::{Dim, Game, Mining, Screen, level_sounds::LevelSound};
 use crate::game::api_values::TryIntoApi;
+use chunk_cache::{RemoteChunkSlots, storage_range};
 use horizon_client::actions::Action;
 use horizon_client::first_person::{Hand, SwingAnimation};
 use horizon_client::input_queue::InputQueue;
@@ -37,7 +40,7 @@ use horizon_client::{
     entities::{Experience, ExperienceOrb, ItemEntity},
     hud::HudBatch,
     items::ItemStack,
-    lan::data::{BIOME_REGISTRY, client_biomes},
+    lan::data::{BIOME_REGISTRY, client_biomes, decorate_chat_component},
     menu::Input,
     mobs::{Mob, MobType, Who},
     motion::{MotionWorld, PlayerMotion},
@@ -78,15 +81,14 @@ use {
     horizon_world::{
         level::InteractionResult,
         registry::BlockStateId,
-        stepped_interpolation::{Path, PosRot, Start, SteppedInterpolation},
+        stepped_interpolation::{Pace, Path, PosRot, Start, SteppedInterpolation},
     },
 };
 
 mod abilities;
 mod chat_received;
-mod chunk_batch;
 use chat_received::QueuedChat;
-use chunk_batch::ChunkBatchSizeCalculator;
+use horizon_protocol::chunk_batch::ChunkBatchSizeCalculator;
 pub(in crate::game) mod client_level_tick;
 mod entity_section_steps;
 mod item_use;
@@ -116,41 +118,12 @@ fn chat_type_decorate(
     bound: &play::ChatTypeBound,
     content: &serde_json::Value,
 ) -> serde_json::Value {
-    use horizon_client::scoreboard::tag_to_json;
     let (field, default_key) = match decoration {
         Decoration::Chat => ("chat", "chat.type.text"),
         Decoration::Narration => ("narration", "chat.type.text.narrate"),
     };
     let decoration = chat_type.and_then(|t| t.get(field));
-    let key = match decoration.and_then(|d| d.get("translation_key")) {
-        Some(Tag::String(s)) => s.to_string_lossy(),
-        _ => default_key.into(),
-    };
-    let parameter = |name: &str| match name {
-        "sender" => tag_to_json(&bound.name),
-        "target" => bound
-            .target
-            .as_ref()
-            .map_or_else(|| serde_json::Value::from(""), tag_to_json),
-        _ => content.clone(),
-    };
-    let with: Vec<serde_json::Value> = match decoration.and_then(|d| d.get("parameters")) {
-        Some(Tag::List(list)) => list
-            .iter()
-            .map(|p| match p {
-                Tag::String(s) => parameter(&s.to_string_lossy()),
-                _ => serde_json::Value::from(""),
-            })
-            .collect(),
-        _ => vec![parameter("sender"), parameter("content")],
-    };
-    let mut component = match decoration.and_then(|d| d.get("style")) {
-        Some(style @ Tag::Compound(_)) => tag_to_json(style),
-        _ => serde_json::json!({}),
-    };
-    component["translate"] = key.into();
-    component["with"] = with.into();
-    component
+    decorate_chat_component(decoration, default_key, bound, content)
 }
 
 /// A text component the server sent, for the HUD.
@@ -161,10 +134,12 @@ pub(super) fn remote_text(tag: &Tag) -> horizon_client::text::Text {
 
 /// `Player.getVoicePitch`: a constant 1.0
 /// (`javap -p -c -constants net.minecraft.world.entity.player.Player`:
-/// `0: fconst_1  1: freturn`), so a player's own hurt and death sounds are
-/// neither raised for a baby nor jittered - `LivingEntity.getVoicePitch`, which
-/// the mobs port, does both. It takes no random, so it draws nothing from the
-/// level random either.
+/// `0: fconst_1  1: freturn`). `LivingEntity.getVoicePitch`, which the mobs
+/// port, raises it for a baby and jitters it; a player's does neither. The
+/// server-side copy of a player's hurt or death sound (`LivingEntity.makeSound`
+/// through `playHurtSound`, and the death sound on the killing blow) plays at
+/// it, while the hurt player's own client plays `handleDamageEvent`'s jittered
+/// pitch instead. It takes no random, so it draws nothing from any random.
 pub(super) fn player_voice_pitch() -> f32 {
     1.0
 }
@@ -244,19 +219,28 @@ impl ChunkGenerator for NoTerrain {
 
 /// A server entity the client tracks (position as last sent).
 pub(super) struct Tracked {
-    kind: String,
+    pub(in crate::game) kind: String,
     /// The entity's UUID (`ClientboundAddEntityPacket`), as `Level.getEntity(UUID)`
     /// resolves it for waypoint and camera identity.
     uuid: u128,
-    position: [f64; 3],
+    pub(in crate::game) position: [f64; 3],
     /// `Entity.getPositionCodec`'s base: the position the server last
     /// reported (AddEntity, MoveEntity, EntityPositionSync), which a move
     /// packet's delta counts from. A TeleportEntity moves the entity but not
     /// this base, so the server's next delta still lands where it means.
     codec_base: [f64; 3],
     silent: bool,
+    /// AddEntity data (for projectiles, the owner's entity id).
+    spawn_data: i32,
     /// `Entity.vehicle`: the entity it rides (`SetPassengers`), whatever either one's type.
     pub(in crate::game) vehicle: Option<u32>,
+    /// Synched `Entity.DATA_POSE` for non-mob copies (mobs keep theirs on `Mob`).
+    pub(in crate::game) pose: mod_api::Pose,
+    /// What `entity_size` answered for this tracked non-mob copy (mobs keep theirs in
+    /// `Mob::size_answer`).
+    pub(in crate::game) size_answer: Option<horizon_client::pose::SizeAnswer>,
+    /// `Entity.tickCount` on the client copy, wrapping like vanilla's `int`.
+    pub(in crate::game) tick_count: i32,
 }
 
 /// `Entity.startRiding` / `removePassenger` for a `SetPassengers` packet: the
@@ -305,6 +289,9 @@ pub(super) enum TrackedKind {
     Tnt,
     ExperienceOrb,
     Other,
+    /// Primed TNT this client has already discarded, its fuse run out, that the server
+    /// still sends packets for: they are ignored, as `Level.getEntity` finds nothing.
+    Discarded,
 }
 
 /// `TrackedKind` for a tracked entity's type id.
@@ -455,6 +442,17 @@ impl CartLerp {
     }
 }
 
+fn interpolation_pace(version: horizon_protocol::adapter::ServerVersion) -> Pace {
+    use horizon_protocol::adapter::ServerVersion;
+    if version.is_pinned_layout() {
+        Pace::Weighted
+    } else if version == ServerVersion::V26_3 {
+        Pace::Eased
+    } else {
+        Pace::Linear
+    }
+}
+
 /// `SteppedInterpolationHandler.doInterpolate`: `setPos` and finite `setRot`.
 fn place_interpolated(m: &mut Mob, at: PosRot) {
     m.position = Vec3::new(at.position[0], at.position[1], at.position[2]);
@@ -569,6 +567,18 @@ pub(super) enum OwnProfile {
     Done(Option<horizon_client::skins::Textures>),
 }
 
+/// What the server has told this client of its own player since the last login or respawn, whose
+/// new player starts from the defaults.
+#[derive(Clone, Copy, Debug, Default)]
+pub(in crate::game) struct OwnSynced {
+    /// A `SetHealth` came.
+    pub health: bool,
+    /// Its maximum health attribute came.
+    pub max_health: bool,
+    /// The inventory's whole content came.
+    pub inventory: bool,
+}
+
 pub(super) struct Remote {
     pub(super) professions: Arc<horizon_client::mobs::villager::ResolvedProfessions>,
     pub session: Session,
@@ -588,6 +598,9 @@ pub(super) struct Remote {
     pub custom_books: bool,
     /// The synced attachments the server sent, by holder.
     pub attachments: HashMap<Holder, ResidentAttachments>,
+    /// Mod-declared general entities the server paired with this client
+    /// (`horizon:general_entity`).
+    pub(in crate::game) general_entities: general::RemoteGeneralEntities,
     /// The server samples far terrain for us, this far at most (`lod_net`).
     pub far_terrain: Option<horizon_client::lod_net::Offer>,
     /// Where an older release's server last broke a potion, whose sound this client played
@@ -599,6 +612,7 @@ pub(super) struct Remote {
     /// The block, item and fluid tags of `registries` by name, as native mods read them
     /// (`install_remote_tags`).
     pub(super) tags: Option<horizon_client::items::Items>,
+    pub(super) has_item_tags: bool,
     /// Synced data maps sent by the server on join or `/reload` (`install_remote_data_maps`).
     pub(in crate::game) data_maps: Option<crate::game::native_data_maps::DataMaps>,
     initial_data_maps: Option<Vec<u8>>,
@@ -608,6 +622,8 @@ pub(super) struct Remote {
     pub(super) enchantments: Option<Arc<horizon_client::enchant::Enchantments>>,
     /// The host's banner patterns and ordered loom tags, when synchronized.
     pub(super) banners: Option<Arc<horizon_client::banner::Banners>>,
+    /// The host's painting variants and `#minecraft:placeable` tag, when synchronized.
+    pub(super) painting_variants: Option<crate::game::paintings::PaintingVariants>,
     pub(super) joined: bool,
     /// The connection follows a `/transfer` (`ConnectScreen.startConnecting` with a
     /// `TransferState`): a failed join is titled `connect.failed.transfer`.
@@ -622,6 +638,8 @@ pub(super) struct Remote {
     pub(super) logged_in: bool,
     status: String,
     pub(in crate::game) entity_id: i32,
+    /// `Entity.tickCount` of the client's own `LocalPlayer`, wrapping like vanilla's `int`.
+    pub(in crate::game) own_tick_count: i32,
     local_entity_silent: bool,
     /// `Minecraft.cameraEntity` when the server put the view on another
     /// entity (ClientboundSetCameraPacket); None while it is the player.
@@ -637,6 +655,10 @@ pub(super) struct Remote {
     /// sent none the game takes): owned by the connection, so entering a level touches no other
     /// level's facts, the integrated server's included.
     pub(in crate::game) level_facts: Option<Arc<horizon_world::dimension_type::DimensionFacts>>,
+    pub(in crate::game) definitions: Option<Arc<horizon_client::lan::data::world::Definitions>>,
+    pub(in crate::game) tests: Option<crate::game::test_instances::Tests>,
+    pub(in crate::game) transformers: Option<horizon_client::block_transform::Transformers>,
+    sulfur: Option<Arc<horizon_client::mobs::sulfur_cube::Archetypes>>,
     /// The sky, fog and cloud attributes (and timelines) of the level from the server's synced
     /// dimension type (`None` when the server sent no type data or when the type is refused).
     pub(in crate::game) level_environment: Option<level_format::LevelEnvironment>,
@@ -681,6 +703,12 @@ pub(super) struct Remote {
     /// teleport, so a prediction made before it keeps its block but not its snap.
     last_teleport_sequence: i32,
     pub(super) position_sender: horizon_client::player_sync::PositionSender,
+    /// Where the server still has the local player after a client mod moved it
+    /// (`set_local_player_position`), until the next position report goes out: the base a
+    /// relative teleport of the server's applies to, since the server's own position is
+    /// the one it moves. Dropped when the server places the player another way (a teleport,
+    /// a seat, a bed, a new level).
+    pub(in crate::game) local_position_base: Option<Vec3>,
     last_input: u8,
     was_sprinting: bool,
     /// The slot the server last heard (`MultiPlayerGameMode.carriedIndex`): a cell, so `send` can
@@ -693,7 +721,7 @@ pub(super) struct Remote {
     /// holds its abilities from the login on; here the player is made at
     /// the first teleport, which takes them then.
     abilities: Option<play::PlayerAbilities>,
-    loaded_sent: bool,
+    pub(in crate::game) loaded_sent: bool,
     /// The dimension of the client level the mods heard made
     /// (`native_client_level_load`), to be told dropped once.
     pub(in crate::game) heard_level: Option<String>,
@@ -727,7 +755,17 @@ pub(super) struct Remote {
     /// A mod menu's extra data, kept for the `OpenScreen` of its window that
     /// follows (`horizon:menu_extra`).
     pub(in crate::game) menu_extra: Option<horizon_protocol::menu_extra::Message>,
+    /// Mod inventory slots shown on the survival inventory screen (`horizon:menu_extra` rev 2).
+    pub(in crate::game) inventory_extra_slots:
+        Vec<super::native_inventory_slots::ClientInventoryExtraSlot>,
+    /// Server generation attached to the current inventory slot bindings.
+    pub(in crate::game) inventory_extra_generation: i64,
+    pub(in crate::game) inventory_extra_press: Option<(String, i64)>,
+    /// Bumped whenever `inventory_extra_slots` geometry (count, id, position) changes.
+    pub(in crate::game) inventory_extra_geometry_rev: u64,
     pub(super) entities: HashMap<i32, Tracked>,
+    /// The ids behind [`TrackedKind::Discarded`], until the server removes or re-adds them.
+    pub(super) discarded: std::collections::HashSet<i32>,
     /// Per-tick remote entity scratch retained between frames.
     tick_fluids: Vec<Option<horizon_client::mobs::living::Fluids>>,
     tick_rain: Vec<bool>,
@@ -753,15 +791,22 @@ pub(super) struct Remote {
     pub(super) first_passenger: bool,
     /// The player's place in its vehicle's `getPassengers`.
     pub(super) passenger_index: usize,
-    /// Item entities waiting for their item data: where they are and their motion.
-    pub(super) pending_items: HashMap<i32, ([f64; 3], Vec3)>,
+    /// Item entities waiting for their item data: where they are, their motion,
+    /// and any entity flags (`DATA_NO_GRAVITY`) that arrived before the stack.
+    pub(super) pending_items: HashMap<i32, entity_updates::PendingItem>,
     /// The entities in view as the server's packets last said them, for a recording that starts
     /// mid-session (`studio::entity_mirror`).
     pub(super) entity_mirror: horizon_client::studio::entity_mirror::EntityMirror,
     pub(super) health: (f32, i32, f32),
+    /// The exhaustion `horizon:exhaustion_sync` last delivered. `None` until a
+    /// Horizon server sends it, and on a vanilla server.
+    pub(in crate::game) exhaustion: Option<f32>,
+    pub(in crate::game) own_synced: OwnSynced,
     /// `LocalPlayer.flashOnSetHealth`: set by the first health the server
     /// sends; from then on a drop starts the hurt animation.
     flash_on_set_health: bool,
+    /// Own damage already felt with the hurt sound, before SetHealth.
+    hurt_feedback_tick: Option<i32>,
     game_mode: i32,
     pub chat: Vec<(String, Instant)>,
     /// Lines received since joining, for the control socket's events.
@@ -811,6 +856,12 @@ pub(super) struct Remote {
     own_profile: OwnProfile,
     /// The skin texture each profile's players show, once its download is ready.
     skins: HashMap<u128, String>,
+    /// The resolved skins that use the slim model (`PlayerSkin.model`): the
+    /// textures' `slim`, plus the local player's launcher offline skin and
+    /// signed-in account skin, which `skin_textures` never holds. Kept
+    /// alongside `skins` so `listed_player_skins` reads the model the game
+    /// draws, not the textures property.
+    skin_slim: std::collections::HashSet<u128>,
     skins_revision: u64,
     published_skins: Option<(usize, u128, u64, u64)>,
     listed: std::collections::HashSet<u128>,
@@ -905,8 +956,12 @@ pub(super) struct Remote {
     default_clock: Option<i32>,
     overworld_clock: Option<i32>,
     clock_game_time: i64,
+    /// The level the server's spawn (`Game::spawn`) is in: `RespawnData.dimension`.
+    pub(in crate::game) spawn_dimension: Option<String>,
     /// `ClientChunkCache.Storage`'s view centre (ClientboundSetChunkCacheCenterPacket).
     pub(in crate::game) chunk_center: (i32, i32),
+    /// Ring-indexed slots mirroring `ClientChunkCache.Storage` eviction on slot reuse.
+    pub(in crate::game) chunk_slots: RemoteChunkSlots,
     /// Received events a frame left for the next one, in order, with each
     /// item's arrival time so `BACKLOG_LIMIT` tracks the front item's age
     /// instead of staying overdue for an entire continuous chunk stream.
@@ -1095,7 +1150,7 @@ impl Game<'_> {
     fn item_id(&self, name: &str) -> i32 {
         self.item_id_body(name)
     }
-    pub(super) fn to_stack(&self, s: &Option<Stack>) -> Option<ItemStack> {
+    pub(in crate::game) fn to_stack(&self, s: &Option<Stack>) -> Option<ItemStack> {
         self.to_stack_body(s)
     }
     pub(super) fn to_network(&self, s: &Option<ItemStack>) -> Option<Stack> {
@@ -1193,7 +1248,7 @@ impl Game<'_> {
     }
 
     // level_state.rs
-    pub(super) fn set_registries(&mut self, registries: Arc<Dynamic>) {
+    pub(super) fn set_registries(&mut self, registries: Arc<Dynamic>) -> Result<()> {
         self.set_registries_body(registries)
     }
     pub(in crate::game) fn enter_remote_dimension(
@@ -1207,7 +1262,12 @@ impl Game<'_> {
     pub(super) fn remote_chunk_in_range(&self, x: i32, z: i32) -> bool {
         self.remote_chunk_in_range_body(x, z)
     }
-    fn chunk_inside_remote_range(center: (i32, i32), distance: i32, x: i32, z: i32) -> bool {
+    pub(in crate::game) fn chunk_inside_remote_range(
+        center: (i32, i32),
+        distance: i32,
+        x: i32,
+        z: i32,
+    ) -> bool {
         Self::chunk_inside_remote_range_body(center, distance, x, z)
     }
     pub(in crate::game) fn drop_remote_chunks_out_of_range(
@@ -1280,10 +1340,34 @@ impl Game<'_> {
     /// Which list this tracked entity lives in, for its move and motion
     /// packets; `Other` when the client does not track it.
     pub(super) fn tracked_entity_kind(&self, id: i32) -> TrackedKind {
-        self.remote
+        let Some(r) = self.remote.as_ref() else {
+            return TrackedKind::Other;
+        };
+        if r.discarded.contains(&id) {
+            return TrackedKind::Discarded;
+        }
+        r.entities
+            .get(&id)
+            .map_or(TrackedKind::Other, |t| tracked_kind(&t.kind))
+    }
+    /// The position in `mobs` of the mob or player a packet names. An entity tracked as a type
+    /// `spawn_entity` gives no `Mob` (an item, arrow, boat or minecart) answers `None` from its
+    /// type: `mob_index` keeps no slot for it, so asking there walks every mob.
+    pub(super) fn remote_mob_slot(&mut self, id: i32) -> Option<usize> {
+        if let Some(i) = self.mob_index.cached(&self.mobs, id as u32) {
+            return Some(i);
+        }
+        let mobless = self
+            .remote
             .as_ref()
             .and_then(|r| r.entities.get(&id))
-            .map_or(TrackedKind::Other, |t| tracked_kind(&t.kind))
+            .is_some_and(|t| {
+                t.kind != "minecraft:player" && !self.res.mob_types().contains_key(&t.kind)
+            });
+        if mobless {
+            return None;
+        }
+        self.mob_index.find(&self.mobs, id as u32)
     }
     pub(super) fn client_attachment_entity_exists(&self, holder: Holder) -> bool {
         self.client_attachment_entity_exists_body(holder)
@@ -1458,10 +1542,10 @@ impl Game<'_> {
     fn tick_remote_guardian_eyes(&mut self, running: bool) {
         self.tick_remote_guardian_eyes_body(running)
     }
-    pub(in crate::game) fn tick_remote_arm_poses(&mut self) {
-        self.tick_remote_arm_poses_body()
+    pub(in crate::game) fn extract_remote_arm_poses(&mut self) {
+        self.extract_remote_arm_poses_body()
     }
-    fn tick_remote_entities(&mut self, running: bool) {
+    pub(in crate::game) fn tick_remote_entities(&mut self, running: bool) {
         self.tick_remote_entities_body(running)
     }
 
@@ -1503,6 +1587,9 @@ impl Game<'_> {
     }
     pub(super) fn send_creative_slots(&mut self) {
         self.send_creative_slots_body()
+    }
+    pub(super) fn send_creative_slots_since(&mut self, before: &[Option<ItemStack>]) {
+        self.send_creative_slots_since_body(before)
     }
     fn remote_synced(&mut self) {
         self.remote_synced_body()
@@ -1739,7 +1826,7 @@ impl Game<'_> {
     fn remote_reject_container(&mut self, container: i32) {
         self.remote_reject_container_body(container)
     }
-    fn remote_close_local(&mut self) {
+    pub(in crate::game) fn remote_close_local(&mut self) {
         self.remote_close_local_body()
     }
     fn remote_open_merchant(
@@ -1779,6 +1866,12 @@ impl Game<'_> {
     pub(super) fn remote_respawn(&mut self) {
         self.remote_respawn_body()
     }
+    fn open_remote_death_screen(&mut self) {
+        self.open_remote_death_screen_body()
+    }
+    fn tick_remote_dead_player(&mut self) -> Result<()> {
+        self.tick_remote_dead_player_body()
+    }
     pub(super) fn remote_screen_up(&self) -> bool {
         self.remote_screen_up_body()
     }
@@ -1812,7 +1905,7 @@ impl Game<'_> {
     pub(super) fn remote_player_uuid(&self, id: u32) -> Option<u128> {
         self.remote_player_uuid_body(id)
     }
-    pub(super) fn remote_player_names(&self) -> Vec<(u32, String)> {
+    pub(super) fn remote_player_names(&self) -> Vec<(u32, &str)> {
         self.remote_player_names_body()
     }
     fn remote_clock_tick(&mut self) {
@@ -1837,7 +1930,7 @@ fn look_at_rotation(from: [f64; 3], to: [f64; 3]) -> (f32, f32) {
 
 /// `PositionMoveRotation.calculateAbsolute`'s pitch: the packet's pitch,
 /// added to `source` when it is relative, clamped to +-90.
-fn position_packet_pitch(source: f32, change: f32, relative: bool) -> f32 {
+pub(super) fn position_packet_pitch(source: f32, change: f32, relative: bool) -> f32 {
     let offset = if relative { source } else { 0.0 };
     (offset + change).clamp(-90.0, 90.0)
 }
@@ -2034,7 +2127,7 @@ pub(super) fn input_ordinal(input: Input) -> i32 {
     }
 }
 
-mod dry_level;
+pub(in crate::game) mod dry_level;
 use dry_level::DryLevel;
 
 type DrySound = (
@@ -2053,13 +2146,10 @@ type DryPlace = (horizon_core::position::BlockPos, DryChanges);
 /// The blocks a guest's hand flips that its use predicts (and hears at once): a wooden or
 /// copper door, trapdoor or fence gate, a lever, a button or a cauldron, whose fill level
 /// changes as the bucket, bottle or dye lands. An iron door or trapdoor has no hand use.
-pub(super) fn hand_operated(name: &str) -> bool {
-    let name = name.trim_start_matches("minecraft:");
-    ((name.ends_with("_door") || name.ends_with("_trapdoor")) && !name.starts_with("iron_"))
-        || name.ends_with("_fence_gate")
-        || name.ends_with("_button")
-        || name == "lever"
-        || name.ends_with("cauldron")
+/// The class test lives with the wind charge's, which asks `BlockSetType.canOpenByWindCharge`
+/// of the same blocks.
+pub(super) fn hand_operated(data: &horizon_world::level::data::BlockData) -> bool {
+    crate::game::wind::hand_operated(data)
 }
 
 /// `InteractionHand` on the wire.
@@ -2231,10 +2321,18 @@ struct RemoteUseWorld<'g, 'a>(&'g mut Game<'a>, mod_api::InteractionAttempt);
 
 impl horizon_client::interaction_input::TargetUseWorld for RemoteUseWorld<'_, '_> {
     fn use_entity(&mut self) -> bool {
-        self.0.remote_use_entity(Hand::Main)
+        let consumed = self.0.remote_use_entity(Hand::Main);
+        if consumed {
+            self.0.suppress_legacy_block();
+        }
+        consumed
     }
     fn use_block(&mut self) -> bool {
-        self.0.remote_use_block(Hand::Main)
+        let consumed = self.0.remote_use_block(Hand::Main);
+        if consumed {
+            self.0.suppress_legacy_block();
+        }
+        consumed
     }
     fn use_item(&mut self) {
         self.0.remote_use_hands(self.1);
@@ -2276,8 +2374,17 @@ impl horizon_client::interaction_input::InteractionWorld for RemoteInputWorld<'_
     fn pick(&mut self) {
         // Minecraft.pickBlockOrEntity: an entity before the block is asked
         // for (`handlePickItemFromEntity`), else the block.
-        if let Some(entity) = self.0.pick_entity_hit() {
-            if let Some(id) = entity {
+        let mut block = None;
+        let mut entity = None;
+        if let Some(hit) = self.0.pick_entity_hit() {
+            let Some(id) = hit else { return };
+            entity = self
+                .0
+                .native_lifecycle
+                .epoch()
+                .map(|epoch| mod_api::EntityRef::new(epoch, id as u32));
+            if entity.is_none() {
+                // No epoch to name the entity with: vanilla pick stands.
                 if self
                     .0
                     .native_interaction(
@@ -2293,21 +2400,44 @@ impl horizon_client::interaction_input::InteractionWorld for RemoteInputWorld<'_
                     id,
                     include_data: self.0.has_control_down(),
                 }));
-            }
-        } else if let Some(hit) = self.0.pick() {
-            if self
-                .0
-                .native_interaction(
-                    InteractionKey::PickBlock,
-                    Hand::Main,
-                    mod_api::InteractionAttempt::Press,
-                )
-                .canceled
-            {
                 return;
             }
+        } else if let Some(hit) = self.0.pick() {
+            block = Some(mod_api::BlockPos::new(hit.pos[0], hit.pos[1], hit.pos[2]));
+        } else {
+            return;
+        }
+        if self
+            .0
+            .native_interaction(
+                InteractionKey::PickBlock,
+                Hand::Main,
+                mod_api::InteractionAttempt::Press,
+            )
+            .canceled
+        {
+            return;
+        }
+        // `client_pick`: observe, cancel, or redirect the target. The stack
+        // is the server's to decide here, so a set stack is ignored.
+        let mut stack = None;
+        let mut canceled = false;
+        self.0
+            .native_client_pick(&mut block, &mut entity, &mut stack, &mut canceled);
+        // Clearing both targets cancels; a final target outside vanilla
+        // reach, or a stale-epoch entity, is not sent either. The server
+        // checks reach again, but it cannot recover a discarded epoch.
+        if canceled || !self.0.client_pick_target_ok(block, entity) {
+            return;
+        }
+        if let Some(entity) = entity {
+            self.0.send(S::PickItemFromEntity(play::PickItemFromEntity {
+                id: entity.id() as i32,
+                include_data: self.0.has_control_down(),
+            }));
+        } else if let Some(block) = block {
             self.0.send(S::PickItemFromBlock(play::PickItemFromBlock {
-                pos: hit.pos,
+                pos: [block.x, block.y, block.z],
                 include_data: self.0.has_control_down(),
             }));
         }
@@ -2436,6 +2566,12 @@ impl Remote {
             .get(&id)
             .map(|t| (t.kind.as_str(), t.position))
     }
+    /// Owner id from `Projectile.recreateFromPacket`. Only call for a projectile:
+    /// other entity classes give the packet's data field different meanings.
+    pub(super) fn tracked_projectile_owner(&self, id: i32) -> Option<i32> {
+        let owner = self.entities.get(&id)?.spawn_data;
+        (owner != 0 && owner != id).then_some(owner)
+    }
     /// The profile of the player entity `id`: this window's own player, or
     /// another one by the UUID it was added with and its profile name.
     pub(super) fn level_player(&self, id: i32) -> Option<(u128, Option<&str>)> {
@@ -2447,6 +2583,9 @@ impl Remote {
     }
     /// `ClientPacketListener.getSeenPlayers`: the player-info entries of the
     /// players this connection has seen, without this client's own profile.
+    /// 26.4's pause menu no longer reads it (other players is gated on the
+    /// multiplayer server instead); the seen set stays for its tests.
+    #[allow(dead_code)]
     pub(super) fn seen_players_other_than_self(&self) -> usize {
         self.seen_players
             .iter()
@@ -2599,6 +2738,12 @@ impl Remote {
         self.tab_players
             .get(&uuid)
             .is_some_and(|t| t.game_mode == SPECTATOR)
+    }
+    /// `AbstractClientPlayer.isCreative` follows the player's tab entry.
+    pub(super) fn player_is_creative(&self, uuid: u128) -> bool {
+        self.tab_players
+            .get(&uuid)
+            .is_some_and(|t| t.game_mode == horizon_client::lan::guest::CREATIVE)
     }
     /// The entity id of a player in the level, by profile UUID.
     pub(super) fn player_entity(&self, uuid: u128) -> Option<u32> {
@@ -2771,6 +2916,8 @@ mod native_entity_tests;
 #[cfg(test)]
 mod dimension_transition_tests;
 #[cfg(test)]
+mod map_session_tests;
+#[cfg(test)]
 mod previous_game_mode_tests;
 
 #[cfg(test)]
@@ -2778,6 +2925,9 @@ mod respawn_cooldown_tests;
 
 #[cfg(test)]
 mod unpredicted_use_tests;
+
+#[cfg(test)]
+mod server_item_use_tests;
 
 #[cfg(test)]
 mod effect_blend_tests;
@@ -2790,6 +2940,8 @@ mod level_sound_tests;
 mod attachment_query_tests;
 #[cfg(test)]
 mod border_use_tests;
+#[cfg(test)]
+mod cooldown_use_tests;
 #[cfg(test)]
 mod item_menu_screen_tests;
 #[cfg(test)]
@@ -2807,6 +2959,8 @@ pub(crate) mod tests;
 mod client_tick_rate_tests;
 #[cfg(test)]
 mod movement_input_tests;
+#[cfg(test)]
+mod no_gravity_tests;
 #[cfg(test)]
 #[path = "player_tick_tests.rs"]
 mod player_tick_tests;

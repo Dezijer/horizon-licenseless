@@ -10,7 +10,7 @@
 //! ENDS-WHEN: every kind ticks from the join-order walk.
 
 use super::{Game, Result};
-use horizon_client::join_seq::{JoinSeq, Joined};
+use horizon_client::join_seq::JoinSeq;
 use horizon_client::random_source;
 use horizon_core::geometry::Vec3;
 use horizon_core::random::RandomSource as _;
@@ -108,11 +108,6 @@ fn is_unsimulated_other(o: &super::commands::OtherEntity) -> bool {
     o.knot_check.is_none() && o.eye.is_none() && !super::general::quarantined_kind(&o.kind)
 }
 
-/// The lowest join number in a batch, or none when it is empty.
-pub(super) fn first_join<T: Joined>(list: &[T]) -> Option<JoinSeq> {
-    list.iter().map(Joined::join_seq).min()
-}
-
 impl Game<'_> {
     /// `PersistentEntitySectionManager.startTicking`: an idle orb, primed TNT
     /// or falling block whose chunk now ticks entities (a piston pushed it into
@@ -185,15 +180,15 @@ impl Game<'_> {
         let mut falling_ticked = std::mem::take(&mut self.ordered.falling_ticked);
         falling_ticked.clear();
         let firsts = [
-            first_join(&self.armor_stands),
-            first_join(&self.boats),
-            first_join(&self.carts),
-            first_join(&self.tridents),
-            first_join(&self.rockets),
-            first_join(&self.dropped),
-            first_join(&self.mobs),
-            first_join(&self.creatures.projectiles),
-            first_join(&self.resident_entities.general.rows),
+            self.armor_stands.min_join(),
+            self.boats.min_join(),
+            self.carts.min_join(),
+            self.tridents.min_join(),
+            self.rockets.min_join(),
+            self.dropped.min_join(),
+            self.mobs.min_join(),
+            self.creatures.projectiles.min_join(),
+            self.resident_entities.general.rows.min_join(),
         ];
         // A batch ticks whole, so an entity of the three kinds goes after the
         // last batch that holds anything that joined before it.
@@ -220,6 +215,18 @@ impl Game<'_> {
     /// block that joined before `cut` and has not ticked this tick.
     pub(super) fn run_ordered_ticks(&mut self, cut: JoinSeq, late: bool) -> Result<()> {
         let _span = horizon_client::spans::guard("ordered_ticks");
+        // A landing falling block sends each player tracking it a packet: they reach a player's
+        // network thread together at the pass's end, not one wake at a time.
+        let holding = horizon_client::lan::Holding::start();
+        let result = self.tick_in_join_order(cut, late);
+        drop(holding);
+        if let Some(host) = &self.lan {
+            horizon_client::lan::flush_all(host.hub.guests.iter().map(|g| &g.sender));
+        }
+        result
+    }
+
+    fn tick_in_join_order(&mut self, cut: JoinSeq, late: bool) -> Result<()> {
         self.native_ordered_entity_sizes();
         let mut first_error = None;
         let mut followed = None;
@@ -274,6 +281,8 @@ impl Game<'_> {
         // run and again after an explosion, which can move or remove them.
         let mut obstacles: Option<horizon_client::entities::ObstacleGrid> = None;
         let mut nearby = Vec::new();
+        // Where the next falling block stands: they tick in join order.
+        let mut next_falling = 0;
         for (key, kind, join) in pending.drain(..) {
             // The furthest join ticked: the late pass's earlier joins do not
             // move it back over an orb that ticked before them.
@@ -331,9 +340,10 @@ impl Game<'_> {
                     }
                 }
                 Pending::Falling => {
-                    let Some(i) = self.falling.locate(join) else {
+                    let Some(i) = self.falling.locate_hinted(join, next_falling) else {
                         continue;
                     };
+                    next_falling = i + 1;
                     let at = self.falling[i].position;
                     if entity_ticking(at.x.floor() as i32, at.z.floor() as i32) {
                         let id = self.falling[i].id;
@@ -351,7 +361,7 @@ impl Game<'_> {
                         if !ticks || self.target_removed(&super::commands::Target::Falling(id)) {
                             continue;
                         }
-                        let Some(i) = self.falling.locate(join) else {
+                        let Some(i) = self.falling.locate_hinted(join, i) else {
                             continue;
                         };
                         events = true;
@@ -452,6 +462,7 @@ impl Game<'_> {
                             &self.loop_context,
                             if silent { None } else { Some(&mut on_sound) },
                             &nearby,
+                            Some(world_movement!(self)),
                             &mut |world, damage| {
                                 let (damage_type, vanilla) = if damage == "minecraft:on_fire" {
                                     ("minecraft:on_fire", refuses[1])
@@ -606,12 +617,13 @@ impl Game<'_> {
         if !step.in_water && step.moved.y < 0.0 {
             fall -= f64::from(step.moved.y as f32);
         }
-        if o.on_ground {
+        if !step.skipped && o.on_ground {
             if fall > 0.0 {
                 // Entity.checkFallDamage: the block's fallOn, then HIT_GROUND.
                 let (id, position, bounds) = (o.id, o.position, o.bounds());
-                self.non_living_fall_on(id, position, bounds, fall);
-                self.post_landing_event(position, bounds, false);
+                let support = o.support.supporting_block;
+                self.non_living_fall_on(id, position, bounds, support, fall);
+                self.post_landing_event(position, support, false);
             }
             fall = 0.0;
         }
@@ -625,7 +637,6 @@ impl Game<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::first_join;
     use horizon_client::chunk::Chunk;
     use horizon_client::join_seq::{JoinList, JoinSeq, Joined as _};
     use horizon_core::position::ChunkPos;
@@ -863,7 +874,7 @@ mod tests {
         }
         let first = list[0].join_seq();
         list.swap(0, 2);
-        assert_eq!(first_join(&list), Some(first));
+        assert_eq!(list.min_join(), Some(first));
     }
 
     #[test]

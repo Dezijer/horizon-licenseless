@@ -85,13 +85,8 @@ impl Game<'_> {
             }
             WindowEvent::CursorMoved { position, .. } if active => {
                 // Keep the pointer current for the returning screen without moving its widgets.
-                if let Some(r) = &self.renderer {
-                    let scale = HudBatch::new(
-                        [r.config.width, r.config.height],
-                        self.settings.gui_scale_inputs(),
-                    )
-                    .scale;
-                    self.cursor = (position.x as f32 / scale, position.y as f32 / scale);
+                if let Some(metrics) = self.pointer_metrics() {
+                    self.cursor = metrics.project(*position);
                 }
                 true
             }
@@ -102,12 +97,17 @@ impl Game<'_> {
         }
     }
 
-    /// A run that a person's stray key, click or mouse move would spoil: a screenshot sequence, a
-    /// `HORIZON_TICK_SCRIPT` scenario or a `record-replay`. While one runs, the keyboard, mouse
-    /// and pad at this computer don't reach the game (`locks_out`, `poll_pads`), the window's
+    /// A run that a person's stray key, click or mouse move would spoil: a benchmark, a screenshot
+    /// sequence, a `HORIZON_TICK_SCRIPT` scenario or a `record-replay`. While one runs, the keyboard,
+    /// mouse and pad at this computer don't reach the game (`locks_out`, `poll_pads`), the window's
     /// focus stays as the run found it (`held_focus`) and its pointer grab stays inside the game
     /// (`internal_grab`).
     pub(super) fn scripted_run(&self) -> bool {
+        self.options.benchmark.is_some() || self.has_scripted_frames()
+    }
+
+    /// These runs ask for their own frames. Benchmarks use the normal redraw loop.
+    fn has_scripted_frames(&self) -> bool {
         self.export.is_some()
             || self.screenshot_sequence.is_some()
             || self.tick_script.playing()
@@ -256,6 +256,8 @@ impl Game<'_> {
         event: WindowEvent,
         origin: input_trace::InputOrigin,
     ) {
+        // A pointer a mod's screen moved (`set_pointer`) moves before this event is heard.
+        self.apply_pointer_request(event_loop);
         let input = matches!(
             event,
             WindowEvent::KeyboardInput { .. }
@@ -457,9 +459,12 @@ impl Game<'_> {
     /// winit's `about_to_wait`: what happens between frames (stop requests, the closing
     /// save, world entry, the control socket, pads), then the next frame.
     pub(super) fn idle(&mut self, event_loop: &dyn EventLoopCtl) {
+        // A pointer a mod's screen moved (`set_pointer`) moves before the next frame.
+        self.apply_pointer_request(event_loop);
         // This frame's draw has not answered yet; pacing falls back to asking (see
         // `frame_limit_answer`) only for a frame that never draws.
         self.framerate_limit_answer = None;
+        self.apply_pending_mod_link();
         // A splitscreen player's game has nothing to save: P1's shuts the process down.
         let client_quit = self.client_quit.get();
         if !self.options.split_guest
@@ -501,6 +506,11 @@ impl Game<'_> {
                     self.exit_on_error(event_loop);
                 }
             }
+            return;
+        }
+        #[cfg(target_os = "android")]
+        if self.window.is_none() && !self.options.headless {
+            event_loop.set_control_flow(ControlFlow::Wait);
             return;
         }
         if let Err(error) = horizon_client::spans::time("world_entry", || self.resume_world_entry())
@@ -566,7 +576,7 @@ impl Game<'_> {
             if synthesizes_the_frame(
                 self.options.offscreen,
                 self.options.paced_by_split,
-                self.scripted_run(),
+                self.has_scripted_frames(),
                 self.frame_drawn,
             ) {
                 // Offscreen frames don't wait for the window to be drawn: an
@@ -607,6 +617,14 @@ impl Game<'_> {
             Instant::now(),
         ));
     }
+
+    #[cfg(target_os = "android")]
+    pub(super) fn reset_android_frame_timing(&mut self) {
+        self.previous = Instant::now();
+        self.frame_drawn = false;
+        self.last_presented
+            .on_skipped(Some(horizon_client::gfx::NotDrawn::Suspended));
+    }
 }
 
 impl ApplicationHandler for Game<'_> {
@@ -614,13 +632,30 @@ impl ApplicationHandler for Game<'_> {
         if self.window.is_some() {
             return;
         }
+        #[cfg(target_os = "android")]
+        if let Some(renderer) = &mut self.renderer {
+            match renderer.resume_android_surface() {
+                Ok(window) => {
+                    window.request_redraw();
+                    self.window = Some(window);
+                    self.reset_android_frame_timing();
+                    self.notify_window_resize();
+                }
+                Err(error) => {
+                    self.error = Some(error.into());
+                    self.exit_on_error(event_loop);
+                }
+            }
+            return;
+        }
         debug_keys::warm_debug_cpu();
         // The Window constructor: created fullscreen when options.txt or --fullscreen says so.
         let fullscreen = self.settings.fullscreen || self.options.fullscreen;
         let size = self.options.window_size.map(f64::from);
         self.fullscreen = horizon_client::window::FullscreenState::new(fullscreen);
-        let attributes =
-            horizon_client::window::with_icon(Window::default_attributes().with_title("Horizon"));
+        let attributes = horizon_client::window::with_icon(
+            Window::default_attributes().with_title(native_window_icon::window_title()),
+        );
         // Wayland names the window by its app id, which the horizon.desktop entry matches.
         #[cfg(target_os = "linux")]
         let attributes = winit::platform::wayland::WindowAttributesExtWayland::with_name(
@@ -655,6 +690,7 @@ impl ApplicationHandler for Game<'_> {
         drop(window_step);
         match self.new_renderer(window.clone()) {
             Ok(r) => {
+                self.dynamic_textures.set_max_side(r.max_texture_side());
                 self.renderer = Some(r);
                 self.world_renderer_ready = true;
                 self.apply_first_launch_preset();
@@ -672,6 +708,19 @@ impl ApplicationHandler for Game<'_> {
         self.apply_settings();
         self.previous = Instant::now();
     }
+
+    #[cfg(target_os = "android")]
+    fn suspended(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() {
+            self.pause_for_android_suspend();
+            self.window = None;
+            if let Some(renderer) = &mut self.renderer {
+                renderer.suspend_android_surface();
+            }
+        }
+        event_loop.set_control_flow(ControlFlow::Wait);
+    }
+
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         let key = if self.window.as_ref().is_some_and(|w| w.id() == id)
             && !self.scripted_run()
@@ -719,6 +768,10 @@ impl ApplicationHandler for Game<'_> {
         }
     }
     fn device_event(&mut self, event_loop: &ActiveEventLoop, _: DeviceId, event: DeviceEvent) {
+        #[cfg(target_os = "android")]
+        if self.window.is_none() {
+            return;
+        }
         // A mod's own screen that grabbed the pointer reads its motion itself.
         if !self.scripted_run()
             && self.captured
@@ -753,7 +806,7 @@ impl ApplicationHandler for Game<'_> {
                 return;
             }
             // A replay's first-person view belongs to the recording, not to the mouse.
-            if self.replay.playing() && !self.studio.flying() {
+            if self.replay.playing() {
                 return;
             }
             if x != 0.0 || y != 0.0 {
@@ -928,7 +981,9 @@ mod tests {
                     .unwrap();
                 assert!(!(game as &dyn ClientHost).preview_loading_overlay(PREVIEW_MS));
                 game.render_with(|renderer, frame| {
-                    assert_eq!(frame.hud.vertices[0].color, BACKGROUND);
+                    // The reload fades in over Options, unlike the opaque preview.
+                    assert_ne!(frame.hud.vertices[0].color, BACKGROUND);
+                    assert!(frame.hud.vertices.iter().any(|v| v.color == 0x272c_732c));
                     renderer.render(frame)
                 })
                 .unwrap();
@@ -1154,6 +1209,30 @@ mod tests {
             assert!(locks_out(InputOrigin::User, true, &event), "{event:?}");
             assert!(!locks_out(InputOrigin::User, false, &event), "{event:?}");
         }
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn benchmark_locks_local_input_without_taking_over_frame_pacing() {
+        crate::game::native_entity_refs::tests::with_client_game(|game| {
+            game.options.benchmark = Some("village".into());
+            let locked = game.scripted_run();
+            for event in inputs() {
+                assert!(locks_out(InputOrigin::User, locked, &event), "{event:?}");
+                assert!(!locks_out(InputOrigin::Agent, locked, &event), "{event:?}");
+            }
+            assert!(!locks_out(
+                InputOrigin::User,
+                locked,
+                &WindowEvent::CloseRequested,
+            ));
+            assert!(synthesizes_the_frame(
+                false,
+                false,
+                game.has_scripted_frames(),
+                false,
+            ));
+        });
     }
 
     #[test]

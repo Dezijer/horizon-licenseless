@@ -34,7 +34,12 @@ trait EditEntity { fn update<R>(&mut self, i: usize, edit: impl FnOnce(&mut Enti
 impl EditEntity for Vec<Entity> { fn update<R>(&mut self, i: usize, edit: impl FnOnce(&mut Entity) -> R) -> R { edit(&mut self[i]) }
 }
 #[derive(Default)]
-struct Remote { pending_items: HashMap<i32, ((), Vec3)> }
+struct GeneralEntities;
+impl GeneralEntities { fn set_motion(&mut self, _id: i32, _velocity: [f64; 3]) -> bool { false } }
+#[derive(Default)]
+struct PendingItem { position: [f64; 3], velocity: Vec3, no_gravity: bool }
+#[derive(Default)]
+struct Remote { pending_items: HashMap<i32, PendingItem>, general_entities: GeneralEntities }
 #[derive(Default)]
 struct Creatures { projectiles: Vec<Entity> }
 #[derive(Default)]
@@ -51,8 +56,8 @@ impl End { fn remote_eye_motion(&mut self, _id: u32, _v: [f64; 3]) {} }
 #[derive(Default)]
 struct MobIndex;
 impl MobIndex {
-    fn get_mut<'a>(&mut self, mobs: &'a mut [Entity], id: u32) -> Option<&'a mut Entity> {
-        mobs.iter_mut().find(|m| m.id == id)
+    fn find(&mut self, mobs: &[Entity], id: u32) -> Option<usize> {
+        mobs.iter().position(|m| m.id == id)
     }
 }
 // mob_index::IdIndex for the item / falling-block / TNT / orb lists: the
@@ -65,7 +70,7 @@ impl IdIndex {
     }
 }
 #[derive(Clone, Copy, PartialEq)]
-enum TrackedKind { Item, FallingBlock, Tnt, ExperienceOrb, Other }
+enum TrackedKind { Item, FallingBlock, Tnt, ExperienceOrb, Other, #[allow(dead_code)] Discarded }
 #[derive(Default)]
 struct Game {
     mobs: Vec<Entity>, mob_index: MobIndex, dropped: Vec<Entity>, falling: Vec<Entity>, tnts: Vec<Entity>, orbs: Vec<Entity>,
@@ -82,6 +87,7 @@ fn tracked_entity_kind(&self, id: i32) -> TrackedKind {
     else if self.orbs.iter().any(|o| o.id == id as u32) { TrackedKind::ExperienceOrb }
     else { TrackedKind::Other }
 }
+fn remote_mob_slot(&mut self, id: i32) -> Option<usize> { self.mob_index.find(&self.mobs, id as u32) }
 fn remote_dragon_motion(&mut self, _id: i32, _velocity: [f64; 3]) {}
 fn remote_hook_motion(&mut self, _id: u32, _v: Vec3) -> bool { false }
 METHOD

@@ -98,6 +98,14 @@ pub(super) trait Entity: EntityRules {
     /// `Entity.getDeltaMovement`.
     fn velocity(&self) -> Vec3;
     fn velocity_mut(&mut self) -> &mut Vec3;
+    fn current_fall_distance(&self) -> f64;
+    /// `Entity.stuckSpeedMultiplier`, absent on bodies with no stuck state.
+    fn stuck_multiplier(&self) -> Vec3 {
+        Vec3::ZERO
+    }
+    fn stuck_multiplier_mut(&mut self) -> Option<&mut Vec3> {
+        None
+    }
     /// `Entity.resetFallDistance`: how far it has fallen is forgotten, so its next landing
     /// hurts it as a step does. Required, so a new kind states whether it keeps a fall distance.
     fn reset_fall_distance(&mut self);
@@ -149,6 +157,10 @@ pub(super) trait Entity: EntityRules {
     }
     /// `Entity.isRemoved`.
     fn is_removed(&self) -> bool {
+        false
+    }
+    /// `Entity.isSpectator` (a player in spectator mode).
+    fn is_spectator(&self) -> bool {
         false
     }
     /// `instanceof LivingEntity`.
@@ -231,8 +243,18 @@ pub(super) trait Entity: EntityRules {
         }
     }
     /// `Entity.isSupportedBy`.
-    fn is_supported_by(&self, _pos: BlockPos) -> bool {
-        false
+    fn is_supported_by(&self, pos: BlockPos) -> bool {
+        self.move_support() == Some(pos)
+    }
+    /// `Entity.mainSupportingBlockPos` for bodies with nonliving movement.
+    fn move_support(&self) -> Option<BlockPos> {
+        None
+    }
+    fn refresh_move_support(
+        &mut self,
+        _scene: &mut horizon_client::collisions::SceneCollisions,
+        _movement: Option<Vec3>,
+    ) {
     }
     /// `Entity.getEyeY`, where `updateFluidHeightAndDoFluidPushing` reads the
     /// eye's fluid; the top of the box unless a kind sets it.
@@ -331,13 +353,22 @@ pub(super) trait Entity: EntityRules {
     fn can_use_portal(&self, _game: &Game<'_>) -> bool {
         true
     }
-    /// A boat or minecart: the kinds whose portal pass opens the tick, before
-    /// they move (`AbstractMinecart.tick` handles its portal first).
+    /// A boat or minecart.
     fn is_vehicle(&self) -> bool {
         false
     }
+    /// The kinds that move before the others' portal pass, so theirs opens the
+    /// tick: `Entity.baseTick` handles the portal before the entity moves.
+    fn portal_opens_tick(&self) -> bool {
+        self.is_vehicle()
+    }
     /// Whether movement applies portal block effects before Entity's base tick.
     fn portal_after_move(&self) -> bool {
+        false
+    }
+    /// Whether it also handles a portal it entered right after its move, on top
+    /// of its base tick's before it (`ShulkerBullet.tick`).
+    fn portal_again_after_move(&self) -> bool {
         false
     }
     /// Where it stood at the start of its tick, for the kinds that store it
@@ -348,6 +379,11 @@ pub(super) trait Entity: EntityRules {
     /// Whether this tick's movement can have entered a portal block: a stuck
     /// arrow or a trident in the ground that did not move enters none.
     fn portal_sweeps(&self) -> bool {
+        true
+    }
+    /// Whether it enters the portals on its way, not only the ones where its
+    /// move ended.
+    fn portal_on_the_way(&self, _game: &Game<'_>) -> bool {
         true
     }
     /// `Entity.noPhysics` between ticks: its moves pass through the blocks,
@@ -373,6 +409,15 @@ pub(super) trait Entity: EntityRules {
     /// `Entity.setOnGround` from outside the entity's own move (`/tp`'s
     /// `TeleportCommand.performTeleport`); kinds that keep no ground flag ignore it.
     fn set_on_ground(&mut self, _on_ground: bool) {}
+    /// `Entity.setOnGround` does not supply a movement for a horizontal retry.
+    fn set_ground_with_support(
+        &mut self,
+        scene: &mut horizon_client::collisions::SceneCollisions,
+        on_ground: bool,
+    ) {
+        self.set_on_ground(on_ground);
+        self.refresh_move_support(scene, None);
+    }
     /// `PistonMovingBlockEntity.causeBounce`: a slime block sets the velocity
     /// along the movement axis.
     fn piston_slime_bounce(&mut self, movement: Direction) {
@@ -684,6 +729,8 @@ impl horizon_client::block_contact::InsideWalk for ItemInside<'_, '_> {
 pub(in crate::game) struct ProjectileInside<'a, 'g> {
     pub(in crate::game) game: &'a mut Game<'g>,
     pub(in crate::game) shot: &'a mut Projectile,
+    fall_distance: f64,
+    reset_at: Option<horizon_core::position::BlockPos>,
 }
 
 impl horizon_client::block_contact::InsideWalk for ProjectileInside<'_, '_> {
@@ -722,7 +769,7 @@ impl horizon_client::block_contact::InsideWalk for ProjectileInside<'_, '_> {
             Some(definition) => horizon_client::block_contact::entity_inside_shape(
                 &definition.name,
                 &definition.properties,
-                self.shot.fall_distance,
+                self.fall_distance,
                 at,
             ),
             None => horizon_client::block_contact::InsideShape::Full,
@@ -736,6 +783,11 @@ impl horizon_client::block_contact::InsideWalk for ProjectileInside<'_, '_> {
         precise: bool,
         effects: &mut mod_api::InsideEffects,
     ) -> std::result::Result<(), ()> {
+        // Honey and inside bubble columns reset immediately in their own
+        // entityInside call, before the part on that block and later contacts.
+        if self.reset_at == Some(at) {
+            self.fall_distance = 0.0;
+        }
         let shot = &*self.shot;
         self.game.fire_batch_inside(
             horizon_client::block_contact::Contact {
@@ -753,7 +805,7 @@ impl horizon_client::block_contact::InsideWalk for ProjectileInside<'_, '_> {
                     shot.velocity,
                     false,
                     false,
-                    shot.fall_distance,
+                    self.fall_distance,
                     false,
                 )
             },
@@ -770,20 +822,11 @@ mod render_bounds_tests {
         let mut stand = ArmorStand::new(1, Vec3::new(4.0, 64.0, -2.0), 90.0);
         stand.show_arms = true;
         stand.pose[2] = [180.0, 0.0, 45.0];
-        stand.equipment[0] = Some(horizon_client::items::ItemStack {
-            stack_id: horizon_core::provenance::StackId::NONE,
-            item: "minecraft:iron_sword".into(),
-            count: 1,
-            damage: 0,
-            extra: None,
-        });
-        stand.equipment[5] = Some(horizon_client::items::ItemStack {
-            stack_id: horizon_core::provenance::StackId::NONE,
-            item: "minecraft:banner".into(),
-            count: 1,
-            damage: 0,
-            extra: None,
-        });
+        stand.equipment[0] = Some(horizon_client::items::ItemStack::new(
+            "minecraft:iron_sword",
+            1,
+        ));
+        stand.equipment[5] = Some(horizon_client::items::ItemStack::new("minecraft:banner", 1));
         let bounds = stand.render_bounds(0.5);
         assert!(bounds.min_position().x <= 2.0);
         assert!(bounds.max_position().x >= 6.0);
@@ -851,7 +894,18 @@ mod render_bounds_tests {
 
 /// The fields every kind stores under the same names.
 macro_rules! stored_motion {
-    () => {
+    ($fall:ident $(, $stuck:ident)?) => {
+        fn current_fall_distance(&self) -> f64 {
+            self.$fall
+        }
+        $(
+            fn stuck_multiplier(&self) -> Vec3 {
+                self.$stuck
+            }
+            fn stuck_multiplier_mut(&mut self) -> Option<&mut Vec3> {
+                Some(&mut self.$stuck)
+            }
+        )?
         fn id(&self) -> u32 {
             self.id
         }
@@ -953,6 +1007,13 @@ impl Game<'_> {
     /// item's is: the shared walk over its move, the staged fire over a lent
     /// level, and the flush into this projectile's own tick.
     pub(in crate::game) fn sweep_projectile_inside(&mut self, shot: &mut Projectile) {
+        let fall = shot.take_block_contact_fall_distances().unwrap_or(
+            horizon_client::projectiles::ProjectileContactFall {
+                before: shot.fall_distance,
+                after_reset: 0.0,
+                reset_at: None,
+            },
+        );
         if !horizon_client::block_contact::HOOKS
             .get()
             .is_some_and(|hooks| (hooks.any_inside)())
@@ -960,7 +1021,12 @@ impl Game<'_> {
             return;
         }
         let mut effects = mod_api::InsideEffects::default();
-        let mut inside = ProjectileInside { game: self, shot };
+        let mut inside = ProjectileInside {
+            game: self,
+            shot,
+            fall_distance: fall.before,
+            reset_at: fall.reset_at,
+        };
         let movement = horizon_world::entity_move::MovementRecord {
             from: inside.shot.previous,
             to: inside.shot.position,
@@ -973,13 +1039,13 @@ impl Game<'_> {
             &mut visited,
             &mut effects,
         );
-        let ProjectileInside { game, shot } = inside;
+        let ProjectileInside { game, shot, .. } = inside;
         for planned in effects.take_planned() {
             if !shot_alive(shot) {
                 break;
             }
             if let mod_api::PlannedInside::Write(write) = planned {
-                game.apply_projectile_write(shot, write);
+                game.apply_projectile_write(shot, write, fall.after_reset);
             }
         }
     }
@@ -988,7 +1054,12 @@ impl Game<'_> {
     /// projectile takes no effects, no damage table and keeps no stuck
     /// multiplier: `Hurt` and `AddEffect` are skipped, `StuckIn` scales the
     /// movement once, as vanilla's projectiles keep none of the three.
-    fn apply_projectile_write(&mut self, shot: &mut Projectile, write: mod_api::EntityWrite) {
+    fn apply_projectile_write(
+        &mut self,
+        shot: &mut Projectile,
+        write: mod_api::EntityWrite,
+        fall_distance_after_reset: f64,
+    ) {
         let triple = |v: [f64; 3]| Vec3::new(v[0], v[1], v[2]);
         match write {
             mod_api::EntityWrite::Push(v) => {
@@ -1002,7 +1073,9 @@ impl Game<'_> {
                     shot.velocity.z * v[2],
                 );
             }
-            mod_api::EntityWrite::ResetFallDistance => shot.fall_distance = 0.0,
+            mod_api::EntityWrite::ResetFallDistance => {
+                shot.fall_distance = fall_distance_after_reset
+            }
             mod_api::EntityWrite::SetFireTicks(ticks) => shot.fire_ticks = ticks,
             mod_api::EntityWrite::Hurt { .. } | mod_api::EntityWrite::AddEffect { .. } => {}
         }
@@ -1064,7 +1137,13 @@ impl Game<'_> {
         entity_boxes: &[Aabb],
         client: bool,
         splash: &mut impl FnMut(horizon_client::entities::ItemSplash),
-    ) -> (bool, bool, super::ahead::Landed, Option<Vec3>) {
+    ) -> (
+        bool,
+        bool,
+        super::ahead::Landed,
+        Option<Vec3>,
+        Vec<BlockPos>,
+    ) {
         let no_physics = escape_speed.is_some();
         let (step, landed) = self
             .item_tables()
@@ -1104,13 +1183,20 @@ impl Game<'_> {
                 }
             }
             if discarded || item.stack.count == 0 {
-                return (false, true, landed, step.original_movement());
+                return (false, true, landed, step.original_movement(), Vec::new());
             }
         }
-        let alive = self
-            .item_tables()
-            .settle_item(item, no_physics, step, splash);
-        (alive, false, landed, step.original_movement())
+        let mut bubble_surfaces = Vec::new();
+        let alive =
+            self.item_tables()
+                .settle_item(item, no_physics, step, splash, &mut bubble_surfaces);
+        (
+            alive,
+            false,
+            landed,
+            step.original_movement(),
+            bubble_surfaces,
+        )
     }
 }
 
@@ -1126,7 +1212,7 @@ macro_rules! entity_lists {
             Cart(Minecart) carts: carts,
             ArmorStand(ArmorStand) armor_stands: armor_stands,
             Tnt(PrimedTnt) tnts: tnts,
-            Falling(FallingBlock) falling: falling,
+            Falling(Box<FallingBlock>) falling: falling,
             Orb(ExperienceOrb) orbs: orbs,
             Projectile(Projectile) projectiles: creatures.projectiles,
             Rocket(Rocket) rockets: rockets,
@@ -1185,13 +1271,23 @@ macro_rules! define_entity_handles {
         }
 
 
+        impl super::resident_state::ResidentEntities {
+            /// Fallback when the resident table cannot place an ID. Search only
+            /// the supplied level's lists, in the shared walk's storage order.
+            pub(super) fn walk_handle(lists: EntityLists<'_>, id: u32) -> Option<EntityHandle> {
+                $(if let Some(i) = lists.$field.iter().position(|e| e.id() == id) {
+                    return Some(EntityHandle::$kind(i));
+                })*
+                None
+            }
+        }
+
         impl EntityLists<'_> {
             /// Visits every entity once, in the order they joined, whatever the
             /// kind: a merge of the lists, each already in join order, by a
             /// cursor per list. Static dispatch and nothing allocated. Checked:
             /// a list out of join order, or an entity that never joined, stops
             /// the walk with the entity at fault.
-            #[allow(dead_code, reason = "the tick order work that reads this has not landed yet")]
             pub(super) fn walk_in_join_order(
                 self,
                 visit: impl FnMut(EntityHandle, JoinSeq),
@@ -1251,23 +1347,49 @@ macro_rules! define_entity_handles {
             /// Verify a stable identity before returning any index-bearing handle.
             /// Removed next identities resume at the next surviving original join.
             /// The captured join ceiling excludes entities spawned by callbacks.
-            pub(super) fn next_entity_id(&self, cursor: &mut EntityIdCursor) -> Option<(u32, EntityHandle)> {
+            /// Entities `passed` says by their position the caller would do
+            /// nothing to are stepped over in one run over their list: the same
+            /// as the caller skipping each. Projectiles are all returned.
+            pub(super) fn next_entity_id(
+                &self,
+                cursor: &mut EntityIdCursor,
+                passed: impl Fn(Vec3) -> bool,
+            ) -> Option<(u32, EntityHandle)> {
                 $({
                     let (next, hint, remaining) = &mut cursor.$field;
                     if *remaining > 0 {
                         if let Some((id, join)) = *next {
-                            let index = if self$(.$list)+.get(*hint).is_some_and(|e| e.id() == id && e.join_seq() == join) {
+                            // The next one is where it was, or one place down once the
+                            // caller has removed the one just visited (an item a blast
+                            // destroys): asked before the list is searched.
+                            let at = |i: usize| self$(.$list)+.get(i).is_some_and(|e| e.id() == id && e.join_seq() == join);
+                            let index = if at(*hint) {
                                 Some(*hint)
+                            } else if *hint > 0 && at(*hint - 1) {
+                                Some(*hint - 1)
                             } else {
                                 self$(.$list)+.iter().position(|e| e.id() == id && e.join_seq() == join).or_else(|| {
                                     self$(.$list)+.iter().position(|e| e.join_seq() > join && e.join_seq() < cursor.before)
                                 })
                             };
-                            if let Some(i) = index {
-                                *remaining -= 1;
-                                *hint = i + 1;
-                                *next = self$(.$list)+.get(i + 1).filter(|e| e.join_seq() < cursor.before).map(|e| (e.id(), e.join_seq()));
-                                return Some((self$(.$list)+[i].id(), EntityHandle::$kind(i)));
+                            if let Some(mut i) = index {
+                                if !matches!(EntityHandle::$kind(0), EntityHandle::Projectile(_)) {
+                                    let run = self$(.$list)+[i..]
+                                        .iter()
+                                        .take(*remaining)
+                                        .take_while(|e| e.join_seq() < cursor.before && passed(Entity::position(*e)))
+                                        .count();
+                                    i += run;
+                                    *remaining -= run;
+                                }
+                                if *remaining > 0
+                                    && let Some(e) = self$(.$list)+.get(i).filter(|e| e.join_seq() < cursor.before)
+                                {
+                                    *remaining -= 1;
+                                    *hint = i + 1;
+                                    *next = self$(.$list)+.get(i + 1).filter(|e| e.join_seq() < cursor.before).map(|e| (e.id(), e.join_seq()));
+                                    return Some((e.id(), EntityHandle::$kind(i)));
+                                }
                             }
                         }
                         *remaining = 0;
@@ -1308,10 +1430,6 @@ pub(crate) use define_entity_handles;
 
 /// Why [`EntityLists::walk_in_join_order`] stopped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(
-    dead_code,
-    reason = "the tick order work that reads this has not landed yet"
-)]
 pub(super) enum JoinOrderError {
     /// Never put in its list through the list's own `push`, so it has no
     /// join number.
@@ -1325,10 +1443,6 @@ pub(super) enum JoinOrderError {
 /// lengths, `seq(list, i)` the join number of entity `i` of a list, `handle`
 /// names it. Each step takes the lowest next number among the `N` cursors
 /// (a stack array; no allocation).
-#[allow(
-    dead_code,
-    reason = "the tick order work that reads this has not landed yet"
-)]
 fn merge_in_join_order<const N: usize>(
     lens: [usize; N],
     seq: impl Fn(usize, usize) -> JoinSeq,
@@ -1421,27 +1535,105 @@ macro_rules! acting_player_body_of {
     };
 }
 pub(super) use acting_player_body_of;
+/// Borrow the live body of the placed guest with entity id `$id`, one whose turn is not
+/// running (disjoint from `mobs`, `dragon`, and `world`).
+macro_rules! guest_body_of {
+    ($game:ident, $id:expr) => {
+        $game.lan.as_ref().and_then(|lan| {
+            let guest = lan
+                .hub
+                .guests
+                .iter()
+                .find(|guest| guest.placed && guest.entity_id == $id)?;
+            let motion = guest.motion.as_ref()?;
+            Some(horizon_client::health::LivingBody::Player(
+                horizon_client::health::PlayerBody {
+                    entity_id: guest.entity_id,
+                    uuid: Some(guest.uuid),
+                    health: motion.health.health(),
+                    absorption: motion.health.absorption(),
+                    attributes: Some(&motion.attributes),
+                    effects: Some(&guest.effects),
+                    main_hand: guest.inventory.get(guest.selected).and_then(Option::as_ref),
+                    off_hand: guest.offhand.as_ref(),
+                    attachments: Some(&guest.attachments),
+                },
+            ))
+        })
+    };
+}
+pub(super) use guest_body_of;
+/// Borrow the live body of the player with entity id `$id` whose place a guest's turn took: the
+/// host's or an outer guest's, who is not in the hub's records meanwhile.
+macro_rules! outer_body_of {
+    ($game:ident, $id:expr) => {
+        $game.lan_outer_players.iter().find_map(|outer| {
+            let player = outer.player.as_ref().filter(|p| p.entity_id == $id)?;
+            // `enter_guest` swapped the rest of them into the record of the turn's guest.
+            let record = $game.lan.as_ref()?.hub.guest(outer.conn)?;
+            Some(horizon_client::health::LivingBody::Player(
+                horizon_client::health::PlayerBody {
+                    entity_id: player.entity_id,
+                    uuid: outer.uuid,
+                    health: player.health.health(),
+                    absorption: player.health.absorption(),
+                    attributes: Some(&player.attributes),
+                    effects: Some(&record.effects),
+                    main_hand: record
+                        .inventory
+                        .get(outer.selected)
+                        .and_then(Option::as_ref),
+                    off_hand: record.offhand.as_ref(),
+                    attachments: Some(&outer.attachments),
+                },
+            ))
+        })
+    };
+}
+pub(super) use outer_body_of;
+/// Borrow the live body of the player with entity id `$id`, unless they are the one acting: a
+/// guest, or a player whose place a guest's turn took.
+macro_rules! other_player_body_of {
+    ($game:ident, $id:expr) => {
+        crate::game::entity::guest_body_of!($game, $id)
+            .or_else(|| crate::game::entity::outer_body_of!($game, $id))
+    };
+}
+pub(super) use other_player_body_of;
+/// Borrow the live body of the player with entity id `$id`: the acting one, else another.
+/// None for 0 (no attacker) and for a mob's id.
+macro_rules! player_body_of {
+    ($game:ident, $id:expr) => {
+        crate::game::entity::acting_player_body_of!($game)
+            .filter(|body| $id != 0 && body.entity_id() == $id)
+            .or_else(|| crate::game::entity::other_player_body_of!($game, $id))
+    };
+}
+pub(super) use player_body_of;
 
 /// The level `$game` ticks, lent to a hit's damage hooks with its block registry and merged
 /// tag tables, so a mob or the player beside them can take the hit. With `$attack` (an
-/// [`Attack`](horizon_client::health::Attack) the site took first), the level of that attack.
+/// [`Attack`](horizon_client::health::Attack) the site took first), the level of that attack:
+/// when a player made it, `HitHost::causing` answers with that player's live body.
 macro_rules! damage_level_of {
     // The level of the hit inside `Game::with_attack`: the attack that scope lends.
     ($game:ident, scoped) => {
-        &mut horizon_client::health::DamageLevel::of(
-            &mut $game.world,
-            $game.pack.assets.registry,
-            Some(world_items!($game)),
-            Some(&$game.pack.block_registries),
-            &$game.damage_hooks,
-        )
-        .with_attributes(&$game.motion.attributes)
-        .with_epoch($game.native_lifecycle.epoch())
-        .with_entity_attachments(&$game.entity_attachments)
-        .attacked_by($game.combat.attack())
+        crate::game::entity::damage_level_of!($game, $game.combat.attack())
+    };
+    // The acting player takes the hit, so their body is not free to lend: only another's is.
+    ($game:ident, scoped on player) => {
+        crate::game::entity::damage_level_of!($game, $game.combat.attack(), on player)
     };
     ($game:ident, $attack:expr) => {
-        &mut horizon_client::health::DamageLevel::of(
+        &mut crate::game::entity::damage_level_of!(@attack $game, $attack)
+            .with_causing(crate::game::entity::player_body_of!($game, $attack.attacker))
+    };
+    ($game:ident, $attack:expr, on player) => {
+        &mut crate::game::entity::damage_level_of!(@attack $game, $attack)
+            .with_causing(crate::game::entity::other_player_body_of!($game, $attack.attacker))
+    };
+    (@attack $game:ident, $attack:expr) => {
+        horizon_client::health::DamageLevel::of(
             &mut $game.world,
             $game.pack.assets.registry,
             Some(world_items!($game)),
@@ -1762,7 +1954,7 @@ impl Game<'_> {
         });
 
         // Off-walk entity lists (all lists encoded outside `entity_lists!` plus non-saveable kinds).
-        if let Some(d) = self.dragon.as_ref() {
+        for d in self.dragon.iter() {
             out.push(SaveEntityEntry {
                 id: d.id,
                 kind: Cow::Borrowed("minecraft:ender_dragon"),
@@ -2003,6 +2195,17 @@ impl Game<'_> {
     }
 }
 
+/// A non-finite yaw keeps its old value. Only NaN does so for pitch, so infinities clamp.
+macro_rules! validated_rotation {
+    ($entity:expr, $rotation:expr) => {{
+        let [old_yaw, old_pitch] = $entity.rotation();
+        let [yaw, pitch] = $rotation;
+        let yaw = if yaw.is_finite() { yaw } else { old_yaw };
+        let pitch = if pitch.is_nan() { old_pitch } else { pitch };
+        [yaw, pitch.clamp(-90.0, 90.0)]
+    }};
+}
+
 impl Entity for Mob {
     const SERIALIZES_ATTACHMENTS: bool = true;
 
@@ -2035,14 +2238,12 @@ impl Entity for Mob {
     fn rotation(&self) -> [f32; 2] {
         [self.yaw, self.head_pitch]
     }
-    fn set_rotation(&mut self, [yaw, pitch]: [f32; 2]) {
-        let previous = self.rotation();
-        let yaw = if yaw.is_finite() { yaw } else { previous[0] };
-        let pitch = if pitch.is_nan() { previous[1] } else { pitch };
+    fn set_rotation(&mut self, rotation: [f32; 2]) {
+        let [yaw, pitch] = validated_rotation!(self, rotation);
         self.yaw = yaw;
         self.body_yaw = yaw;
         self.head_yaw = yaw;
-        self.head_pitch = pitch.clamp(-90.0, 90.0);
+        self.head_pitch = pitch;
         self.previous_yaw = self.yaw;
         self.previous_head_pitch = self.head_pitch;
     }
@@ -2070,7 +2271,7 @@ impl Entity for Mob {
         load_with_transfer!(game, transferred, load_mob, load_mob_transferred, tag, None);
         Ok(())
     }
-    stored_motion!();
+    stored_motion!(fall_distance, stuck_multiplier);
     fn portal_size(&self) -> Option<(f32, f32)> {
         Some((self.width(), self.height()))
     }
@@ -2105,6 +2306,9 @@ impl Entity for Mob {
     }
     fn is_removed(&self) -> bool {
         self.removed
+    }
+    fn is_spectator(&self) -> bool {
+        self.extra.spectator
     }
     fn is_living(&self) -> bool {
         true
@@ -2159,7 +2363,42 @@ impl Entity for Mob {
     }
 }
 
+/// `Entity.setOnGroundWithMovement` also applies to an external shove, even
+/// for flyers whose own tick uses setPos. This is independent of arrow embedding.
+macro_rules! nonliving_ground {
+    () => {
+        fn on_ground(&self) -> bool {
+            self.on_ground
+        }
+        fn set_on_ground(&mut self, on_ground: bool) {
+            self.on_ground = on_ground;
+        }
+        fn set_piston_on_ground(&mut self, on_ground: bool) {
+            self.on_ground = on_ground;
+        }
+        fn move_support(&self) -> Option<BlockPos> {
+            self.support.supporting_block
+        }
+        fn refresh_move_support(
+            &mut self,
+            scene: &mut horizon_client::collisions::SceneCollisions,
+            movement: Option<Vec3>,
+        ) {
+            horizon_client::entities::check_body_support(
+                scene,
+                self.position,
+                Entity::bounds(self),
+                self.on_ground,
+                movement,
+                None,
+                &mut self.support,
+            );
+        }
+    };
+}
+
 impl Entity for ItemEntity {
+    nonliving_ground!();
     fn set_position(&mut self, position: Vec3) {
         ItemEntity::set_position(self, position);
     }
@@ -2174,17 +2413,11 @@ impl Entity for ItemEntity {
         ItemEntity::set_position(self, self.position.add_vector(movement));
     }
 
-    fn set_on_ground(&mut self, on_ground: bool) {
-        self.on_ground = on_ground;
-    }
     fn rotation(&self) -> [f32; 2] {
         self.rotation
     }
-    fn set_rotation(&mut self, [yaw, pitch]: [f32; 2]) {
-        let previous = self.rotation();
-        let yaw = if yaw.is_finite() { yaw } else { previous[0] };
-        let pitch = if pitch.is_nan() { previous[1] } else { pitch };
-        self.rotation = [yaw, pitch.clamp(-90.0, 90.0)];
+    fn set_rotation(&mut self, rotation: [f32; 2]) {
+        self.rotation = validated_rotation!(self, rotation);
     }
     fn fluid_eye_y(&self) -> f64 {
         ItemEntity::fluid_eye_y(self)
@@ -2220,7 +2453,7 @@ impl Entity for ItemEntity {
         );
         Ok(())
     }
-    stored_motion!();
+    stored_motion!(fall_distance, stuck);
     fn portal_size(&self) -> Option<(f32, f32)> {
         let [w, h, _] = self.dims();
         Some((w, h))
@@ -2240,24 +2473,19 @@ impl Entity for ItemEntity {
     fn bounds(&self) -> Aabb {
         ItemEntity::bounds(self)
     }
-    fn on_ground(&self) -> bool {
-        self.on_ground
-    }
-    fn set_piston_on_ground(&mut self, on_ground: bool) {
-        self.on_ground = on_ground;
-    }
     fn piston_slime_bounce(&mut self, movement: Direction) {
         ItemEntity::piston_slime_bounce(self, movement);
     }
 }
 
 impl Entity for ExperienceOrb {
+    nonliving_ground!();
     fn set_position(&mut self, position: Vec3) {
         ExperienceOrb::set_position(self, position);
     }
 
     fn reset_fall_distance(&mut self) {
-        // An orb keeps no fall distance here.
+        self.fall_distance = 0.0;
     }
     fn move_entity(&mut self, gate: &mut MoveGate, movement: Vec3) {
         if gate.skipped() {
@@ -2266,17 +2494,11 @@ impl Entity for ExperienceOrb {
         self.set_position(self.position.add_vector(movement));
     }
 
-    fn set_on_ground(&mut self, on_ground: bool) {
-        self.on_ground = on_ground;
-    }
     fn rotation(&self) -> [f32; 2] {
         self.rotation
     }
-    fn set_rotation(&mut self, [yaw, pitch]: [f32; 2]) {
-        let previous = self.rotation();
-        let yaw = if yaw.is_finite() { yaw } else { previous[0] };
-        let pitch = if pitch.is_nan() { previous[1] } else { pitch };
-        self.rotation = [yaw, pitch.clamp(-90.0, 90.0)];
+    fn set_rotation(&mut self, rotation: [f32; 2]) {
+        self.rotation = validated_rotation!(self, rotation);
     }
     fn ticks_after_projectiles(&self) -> bool {
         true
@@ -2305,10 +2527,14 @@ impl Entity for ExperienceOrb {
         load_with_transfer!(game, transferred, load_orb, load_orb_transferred, tag, uuid);
         Ok(())
     }
-    stored_motion!();
+    stored_motion!(fall_distance);
     fn portal_size(&self) -> Option<(f32, f32)> {
         let [w, h, _] = self.dims();
         Some((w, h))
+    }
+    /// An older one ticks before the boats and stands (`ordered_tick.rs`).
+    fn portal_opens_tick(&self) -> bool {
+        true
     }
     fn selector_target(&self) -> Option<Target> {
         Some(Target::Orb(self.id))
@@ -2322,21 +2548,17 @@ impl Entity for ExperienceOrb {
     fn bounds(&self) -> Aabb {
         ExperienceOrb::bounds(self)
     }
-    fn on_ground(&self) -> bool {
-        self.on_ground
-    }
-    fn set_piston_on_ground(&mut self, on_ground: bool) {
-        self.on_ground = on_ground;
-    }
     fn piston_slime_bounce(&mut self, movement: Direction) {
         self.velocity = piston_push::bounce_velocity(movement, self.velocity);
         self.on_ground = false;
+        self.support = Default::default();
     }
 }
 
 impl Entity for Boat {
+    nonliving_ground!();
     fn reset_fall_distance(&mut self) {
-        // A boat keeps no fall distance here.
+        self.fall_distance = 0.0;
     }
     fn move_entity(&mut self, gate: &mut MoveGate, movement: Vec3) {
         if gate.skipped() {
@@ -2346,22 +2568,14 @@ impl Entity for Boat {
         *position = position.add_vector(movement);
     }
 
-    fn set_on_ground(&mut self, on_ground: bool) {
-        self.on_ground = on_ground;
-    }
-    fn set_piston_on_ground(&mut self, on_ground: bool) {
-        self.on_ground = on_ground;
-    }
     fn rotation(&self) -> [f32; 2] {
         [self.yaw, self.pitch]
     }
-    fn set_rotation(&mut self, [yaw, pitch]: [f32; 2]) {
-        let previous = self.rotation();
-        let yaw = if yaw.is_finite() { yaw } else { previous[0] };
-        let pitch = if pitch.is_nan() { previous[1] } else { pitch };
+    fn set_rotation(&mut self, rotation: [f32; 2]) {
+        let [yaw, pitch] = validated_rotation!(self, rotation);
         self.yaw = yaw;
         self.previous_yaw = yaw;
-        self.pitch = pitch.clamp(-90.0, 90.0);
+        self.pitch = pitch;
         self.previous_pitch = self.pitch;
     }
     fn native_type(&self) -> Cow<'static, str> {
@@ -2396,7 +2610,7 @@ impl Entity for Boat {
         );
         Ok(())
     }
-    stored_motion!();
+    stored_motion!(fall_distance, stuck);
     fn is_vehicle(&self) -> bool {
         true
     }
@@ -2427,12 +2641,10 @@ impl Entity for Boat {
     fn bounds(&self) -> Aabb {
         Boat::bounds(self)
     }
-    fn on_ground(&self) -> bool {
-        self.on_ground
-    }
 }
 
 impl Entity for Minecart {
+    nonliving_ground!();
     fn reset_fall_distance(&mut self) {
         self.fall_distance = 0.0;
     }
@@ -2444,21 +2656,13 @@ impl Entity for Minecart {
         *position = position.add_vector(movement);
     }
 
-    fn set_on_ground(&mut self, on_ground: bool) {
-        self.on_ground = on_ground;
-    }
-    fn set_piston_on_ground(&mut self, on_ground: bool) {
-        self.on_ground = on_ground;
-    }
     fn rotation(&self) -> [f32; 2] {
         [self.yaw, self.pitch]
     }
-    fn set_rotation(&mut self, [yaw, pitch]: [f32; 2]) {
-        let previous = self.rotation();
-        let yaw = if yaw.is_finite() { yaw } else { previous[0] };
-        let pitch = if pitch.is_nan() { previous[1] } else { pitch };
+    fn set_rotation(&mut self, rotation: [f32; 2]) {
+        let [yaw, pitch] = validated_rotation!(self, rotation);
         self.yaw = yaw;
-        self.pitch = pitch.clamp(-90.0, 90.0);
+        self.pitch = pitch;
     }
     fn native_type(&self) -> Cow<'static, str> {
         self.kind.id().into()
@@ -2492,13 +2696,18 @@ impl Entity for Minecart {
         );
         Ok(())
     }
-    stored_motion!();
+    stored_motion!(fall_distance, stuck);
     fn is_vehicle(&self) -> bool {
         true
     }
     fn portal_size(&self) -> Option<(f32, f32)> {
         let [w, h, _] = self.dims();
         Some((w, h))
+    }
+    /// `AbstractMinecart.applyEffectsFromBlocks`: without `minecart_improvements`
+    /// only the blocks where the cart is.
+    fn portal_on_the_way(&self, game: &Game<'_>) -> bool {
+        game.minecart_improvements()
     }
     fn can_use_portal(&self, game: &Game<'_>) -> bool {
         game.vehicle_can_use_portal(self.id)
@@ -2514,9 +2723,6 @@ impl Entity for Minecart {
     }
     fn bounds(&self) -> Aabb {
         Minecart::bounds(self)
-    }
-    fn on_ground(&self) -> bool {
-        self.on_ground
     }
     /// `tick_blocks` sweeps minecarts along with the players.
     fn sweeps_blocks_inside(&self) -> bool {
@@ -2553,13 +2759,11 @@ impl Entity for ArmorStand {
     fn rotation(&self) -> [f32; 2] {
         [self.yaw, self.pitch]
     }
-    fn set_rotation(&mut self, [yaw, pitch]: [f32; 2]) {
-        let previous = self.rotation();
-        let yaw = if yaw.is_finite() { yaw } else { previous[0] };
-        let pitch = if pitch.is_nan() { previous[1] } else { pitch };
+    fn set_rotation(&mut self, rotation: [f32; 2]) {
+        let [yaw, pitch] = validated_rotation!(self, rotation);
         self.yaw = yaw;
         self.previous_yaw = yaw;
-        self.pitch = pitch.clamp(-90.0, 90.0);
+        self.pitch = pitch;
         self.previous_pitch = self.pitch;
     }
     fn fluid_eye_y(&self) -> f64 {
@@ -2596,7 +2800,7 @@ impl Entity for ArmorStand {
         );
         Ok(())
     }
-    stored_motion!();
+    stored_motion!(enchantment_fall_distance, stuck);
     fn selector_target(&self) -> Option<Target> {
         Some(Target::Stand(self.id))
     }
@@ -2683,11 +2887,15 @@ impl Entity for ArmorStand {
         let (width, height) = armor_stand_size(self);
         Some((width as f32, height as f32))
     }
+    fn portal_opens_tick(&self) -> bool {
+        true
+    }
 }
 
 impl Entity for PrimedTnt {
+    nonliving_ground!();
     fn reset_fall_distance(&mut self) {
-        // Primed TNT keeps no fall distance here.
+        self.fall_distance = 0.0;
     }
     fn move_entity(&mut self, gate: &mut MoveGate, movement: Vec3) {
         if gate.skipped() {
@@ -2697,17 +2905,11 @@ impl Entity for PrimedTnt {
         *position = position.add_vector(movement);
     }
 
-    fn set_on_ground(&mut self, on_ground: bool) {
-        self.on_ground = on_ground;
-    }
     fn rotation(&self) -> [f32; 2] {
         self.rotation
     }
-    fn set_rotation(&mut self, [yaw, pitch]: [f32; 2]) {
-        let previous = self.rotation();
-        let yaw = if yaw.is_finite() { yaw } else { previous[0] };
-        let pitch = if pitch.is_nan() { previous[1] } else { pitch };
-        self.rotation = [yaw, pitch.clamp(-90.0, 90.0)];
+    fn set_rotation(&mut self, rotation: [f32; 2]) {
+        self.rotation = validated_rotation!(self, rotation);
     }
     fn ticks_after_projectiles(&self) -> bool {
         true
@@ -2739,7 +2941,7 @@ impl Entity for PrimedTnt {
         load_with_transfer!(game, transferred, load_tnt, load_tnt_transferred, tag, uuid);
         Ok(())
     }
-    stored_motion!();
+    stored_motion!(fall_distance, stuck);
     /// `EntityTypes.TNT`'s explicit `eyeHeight(0.15F)`. Nothing vanilla reads
     /// for TNT depends on it (only `isEyeInFluid` does), but it is the type's.
     fn fluid_eye_y(&self) -> f64 {
@@ -2753,6 +2955,10 @@ impl Entity for PrimedTnt {
     fn can_use_portal(&self, game: &Game<'_>) -> bool {
         game.tnt_can_use_portal(self.id)
     }
+    /// An older one ticks before the boats and stands (`ordered_tick.rs`).
+    fn portal_opens_tick(&self) -> bool {
+        true
+    }
     fn selector_target(&self) -> Option<Target> {
         Some(Target::Tnt(self.id))
     }
@@ -2763,21 +2969,18 @@ impl Entity for PrimedTnt {
     fn bounds(&self) -> Aabb {
         PrimedTnt::bounds(self)
     }
-    fn on_ground(&self) -> bool {
-        self.on_ground
-    }
-    fn set_piston_on_ground(&mut self, on_ground: bool) {
-        self.on_ground = on_ground;
-    }
     fn piston_slime_bounce(&mut self, movement: Direction) {
         self.velocity = piston_push::bounce_velocity(movement, self.velocity);
         // Leave the ground so the next tick does not apply the on-ground
         // Y * -0.5 friction that cancels the launch.
         self.on_ground = false;
+        self.support = Default::default();
     }
 }
 
-impl Entity for FallingBlock {
+/// The listed row is boxed (`Game::falling`), so the row is the entity.
+impl Entity for Box<FallingBlock> {
+    nonliving_ground!();
     fn reset_fall_distance(&mut self) {
         self.fall_distance = 0.0;
     }
@@ -2791,21 +2994,8 @@ impl Entity for FallingBlock {
     fn rotation(&self) -> [f32; 2] {
         self.rotation
     }
-    fn set_rotation(&mut self, [yaw, pitch]: [f32; 2]) {
-        let previous = self.rotation();
-        let yaw = if yaw.is_finite() { yaw } else { previous[0] };
-        let pitch = if pitch.is_nan() { previous[1] } else { pitch };
-        self.rotation = [yaw, pitch.clamp(-90.0, 90.0)];
-    }
-    fn on_ground(&self) -> bool {
-        self.on_ground
-    }
-    /// `Entity.move(MoverType.PISTON)` ends in `setOnGroundWithMovement`.
-    fn set_piston_on_ground(&mut self, on_ground: bool) {
-        self.on_ground = on_ground;
-    }
-    fn set_on_ground(&mut self, on_ground: bool) {
-        self.on_ground = on_ground;
+    fn set_rotation(&mut self, rotation: [f32; 2]) {
+        self.rotation = validated_rotation!(self, rotation);
     }
     fn ticks_after_projectiles(&self) -> bool {
         true
@@ -2844,7 +3034,7 @@ impl Entity for FallingBlock {
         );
         Ok(())
     }
-    stored_motion!();
+    stored_motion!(fall_distance, stuck);
     fn selector_target(&self) -> Option<Target> {
         Some(Target::Falling(self.id))
     }
@@ -2854,7 +3044,10 @@ impl Entity for FallingBlock {
 }
 
 impl Entity for Projectile {
+    nonliving_ground!();
     fn reset_fall_distance(&mut self) {
+        // An explicit reset after flight supersedes what its contact sweep kept.
+        let _ = self.take_block_contact_fall_distances();
         self.fall_distance = 0.0;
         if let Some(arrow) = self.arrow.as_deref_mut() {
             arrow.fall_distance = 0.0;
@@ -2867,27 +3060,21 @@ impl Entity for Projectile {
                 | horizon_client::projectiles::ProjectileKind::ShulkerBullet { .. }
         )
     }
+    fn portal_again_after_move(&self) -> bool {
+        matches!(
+            self.kind,
+            horizon_client::projectiles::ProjectileKind::ShulkerBullet { .. }
+        )
+    }
     fn rotation(&self) -> [f32; 2] {
         [self.yaw, self.pitch]
     }
-    fn set_rotation(&mut self, [yaw, pitch]: [f32; 2]) {
-        let previous = self.rotation();
-        let yaw = if yaw.is_finite() { yaw } else { previous[0] };
-        let pitch = if pitch.is_nan() { previous[1] } else { pitch };
+    fn set_rotation(&mut self, rotation: [f32; 2]) {
+        let [yaw, pitch] = validated_rotation!(self, rotation);
         self.yaw = yaw;
-        self.pitch = pitch.clamp(-90.0, 90.0);
+        self.pitch = pitch;
         self.previous_yaw = self.yaw;
         self.previous_pitch = self.pitch;
-    }
-    fn on_ground(&self) -> bool {
-        self.on_ground
-    }
-    /// `Entity.move(MoverType.PISTON)` ends in `setOnGroundWithMovement`.
-    fn set_piston_on_ground(&mut self, on_ground: bool) {
-        self.on_ground = on_ground;
-    }
-    fn set_on_ground(&mut self, on_ground: bool) {
-        self.on_ground = on_ground;
     }
     fn native_type(&self) -> Cow<'static, str> {
         self.entity_type().into()
@@ -2962,7 +3149,7 @@ impl Entity for Projectile {
         }
         Ok(())
     }
-    stored_motion!();
+    stored_motion!(fall_distance, stuck_speed);
     /// Arrows and the thrown items and fireballs a chunk saves.
     fn portal_size(&self) -> Option<(f32, f32)> {
         (super::nether_portal::is_arrow(self) || super::nether_portal::is_portal_projectile(self))
@@ -2971,8 +3158,13 @@ impl Entity for Projectile {
     fn portal_from(&self) -> Option<Vec3> {
         Some(self.previous)
     }
+    /// A llama's spit applies no block effects (`LlamaSpit.tick`): it flies past.
     fn portal_sweeps(&self) -> bool {
-        !super::nether_portal::is_arrow(self) || !self.stuck || self.previous != self.position
+        (!super::nether_portal::is_arrow(self) || !self.stuck || self.previous != self.position)
+            && !matches!(
+                self.kind,
+                horizon_client::projectiles::ProjectileKind::LlamaSpit
+            )
     }
     fn selector_target(&self) -> Option<Target> {
         use horizon_client::projectiles::ProjectileKind as K;
@@ -3033,8 +3225,9 @@ impl Entity for Projectile {
 }
 
 impl Entity for Rocket {
+    nonliving_ground!();
     fn reset_fall_distance(&mut self) {
-        // A firework rocket keeps no fall distance here.
+        self.fall_distance = 0.0;
     }
     fn move_entity(&mut self, gate: &mut MoveGate, movement: Vec3) {
         if gate.skipped() {
@@ -3046,21 +3239,8 @@ impl Entity for Rocket {
     fn rotation(&self) -> [f32; 2] {
         self.rotation
     }
-    fn set_rotation(&mut self, [yaw, pitch]: [f32; 2]) {
-        let previous = self.rotation();
-        let yaw = if yaw.is_finite() { yaw } else { previous[0] };
-        let pitch = if pitch.is_nan() { previous[1] } else { pitch };
-        self.rotation = [yaw, pitch.clamp(-90.0, 90.0)];
-    }
-    fn on_ground(&self) -> bool {
-        self.on_ground
-    }
-    /// `Entity.move(MoverType.PISTON)` ends in `setOnGroundWithMovement`.
-    fn set_piston_on_ground(&mut self, on_ground: bool) {
-        self.on_ground = on_ground;
-    }
-    fn set_on_ground(&mut self, on_ground: bool) {
-        self.on_ground = on_ground;
+    fn set_rotation(&mut self, rotation: [f32; 2]) {
+        self.rotation = validated_rotation!(self, rotation);
     }
     fn native_type(&self) -> Cow<'static, str> {
         "minecraft:firework_rocket".into()
@@ -3094,7 +3274,7 @@ impl Entity for Rocket {
         );
         Ok(())
     }
-    stored_motion!();
+    stored_motion!(fall_distance, stuck);
     /// A rocket that carries its owner stays.
     fn portal_size(&self) -> Option<(f32, f32)> {
         (self.attached_to.is_none() && !self.attached).then(|| {
@@ -3104,6 +3284,9 @@ impl Entity for Rocket {
     }
     fn portal_from(&self) -> Option<Vec3> {
         Some(self.previous)
+    }
+    fn portal_opens_tick(&self) -> bool {
+        true
     }
     fn selector_target(&self) -> Option<Target> {
         Some(Target::Rocket(self.id))
@@ -3123,8 +3306,9 @@ impl Entity for Rocket {
 }
 
 impl Entity for ThrownTrident {
+    nonliving_ground!();
     fn reset_fall_distance(&mut self) {
-        // A thrown trident keeps no fall distance here.
+        self.fall_distance = 0.0;
     }
     fn portal_after_move(&self) -> bool {
         true
@@ -3132,22 +3316,10 @@ impl Entity for ThrownTrident {
     fn rotation(&self) -> [f32; 2] {
         [self.yaw, self.pitch]
     }
-    fn set_rotation(&mut self, [yaw, pitch]: [f32; 2]) {
-        let previous = self.rotation();
-        let yaw = if yaw.is_finite() { yaw } else { previous[0] };
-        let pitch = if pitch.is_nan() { previous[1] } else { pitch };
+    fn set_rotation(&mut self, rotation: [f32; 2]) {
+        let [yaw, pitch] = validated_rotation!(self, rotation);
         self.yaw = yaw;
-        self.pitch = pitch.clamp(-90.0, 90.0);
-    }
-    fn on_ground(&self) -> bool {
-        self.on_ground
-    }
-    /// `Entity.move(MoverType.PISTON)` ends in `setOnGroundWithMovement`.
-    fn set_piston_on_ground(&mut self, on_ground: bool) {
-        self.on_ground = on_ground;
-    }
-    fn set_on_ground(&mut self, on_ground: bool) {
-        self.on_ground = on_ground;
+        self.pitch = pitch;
     }
     fn native_type(&self) -> Cow<'static, str> {
         "minecraft:trident".into()
@@ -3180,7 +3352,7 @@ impl Entity for ThrownTrident {
         );
         Ok(())
     }
-    stored_motion!();
+    stored_motion!(fall_distance);
     fn portal_size(&self) -> Option<(f32, f32)> {
         let [w, h, _] = self.dims();
         Some((w, h))
@@ -3188,8 +3360,10 @@ impl Entity for ThrownTrident {
     fn portal_from(&self) -> Option<Vec3> {
         Some(self.previous)
     }
+    /// Nor does one that flies back to its owner (`Entity.isAffectedByBlocks`:
+    /// not with `noPhysics`).
     fn portal_sweeps(&self) -> bool {
-        !self.in_ground || self.previous != self.position
+        !self.no_physics && (!self.in_ground || self.previous != self.position)
     }
     fn selector_target(&self) -> Option<Target> {
         Some(Target::Trident(self.id))
@@ -3228,6 +3402,15 @@ impl Entity for ThrownTrident {
     /// `GameLevel::tick_blocks` sweeps tridents itself.
     fn sweeps_blocks_inside(&self) -> bool {
         false
+    }
+}
+
+impl EntityRules for Box<FallingBlock> {
+    fn is_no_gravity(&self) -> bool {
+        (**self).is_no_gravity()
+    }
+    fn get_default_gravity(&self) -> f64 {
+        (**self).get_default_gravity()
     }
 }
 
@@ -3319,6 +3502,7 @@ mod portal_bounds_tests {
             armor_toughness: 0.0,
             knockback_resistance: 0.0,
             jump_strength: 0.42,
+            spawn_reinforcements: 0.0,
             attributes: Arc::default(),
             item_stack_limits: Default::default(),
             attribute_bounds: Default::default(),
@@ -3329,6 +3513,8 @@ mod portal_bounds_tests {
             water_slowdown: 0.8,
             air_speed: 0.02,
             baby_scale: 0.5,
+            always_baby: false,
+            experience_multiplier: 1.0,
             head_rot_speed: 10.0,
             max_head_x_rot: 40.0,
             max_head_y_rot: 180.0,
@@ -3435,6 +3621,10 @@ mod trident_selector_tests {
 mod restore_tests;
 
 #[cfg(test)]
+#[path = "entity/passing_walk_tests.rs"]
+mod passing_walk_tests;
+
+#[cfg(test)]
 mod join_order_tests {
     use super::{EntityHandle, EntityLists, JoinOrderError};
     use crate::game::{boats::Boat, fireworks::Rocket, trident::ThrownTrident};
@@ -3446,6 +3636,7 @@ mod join_order_tests {
         Vec3::new(0.5, 100.0, 0.5)
     }
 
+    #[derive(Default)]
     struct Lists {
         stands: JoinList<ArmorStand>,
         tridents: JoinList<ThrownTrident>,
@@ -3479,12 +3670,7 @@ mod join_order_tests {
 
     /// Joins five kinds' entities interleaved, the way a level gets them.
     fn mixed() -> (Lists, Vec<EntityHandle>) {
-        let mut l = Lists {
-            stands: JoinList::default(),
-            tridents: JoinList::default(),
-            rockets: JoinList::default(),
-            boats: JoinList::default(),
-        };
+        let mut l = Lists::default();
         l.trident(1);
         l.rocket(2);
         l.stand(3);
@@ -3518,6 +3704,30 @@ mod join_order_tests {
         fn boat(&mut self, id: u32) {
             self.boats.push(Boat::new(id, "oak".into(), at(), 0.0));
         }
+    }
+
+    #[test]
+    fn walk_handle_tracks_removal_and_transfer_between_level_lists() {
+        let find = |level: &Lists, id| {
+            crate::game::resident_state::ResidentEntities::walk_handle(level.view(), id)
+        };
+        let mut source = Lists::default();
+        let mut destination = Lists::default();
+        source.boat(10);
+        source.boat(11);
+        source.rocket(12);
+        assert_eq!(find(&source, 11), Some(EntityHandle::Boat(1)));
+        assert_eq!(find(&source, 12), Some(EntityHandle::Rocket(0)));
+
+        source.boats.remove(0);
+        assert_eq!(find(&source, 10), None);
+        assert_eq!(find(&source, 11), Some(EntityHandle::Boat(0)));
+
+        destination.boat(13);
+        destination.boats.push(source.boats.remove(0));
+        assert_eq!(find(&source, 11), None);
+        assert_eq!(find(&destination, 11), Some(EntityHandle::Boat(1)));
+        assert_eq!(find(&destination, 12), None);
     }
 
     /// The walk visits entities in the order they joined, not list by list.
@@ -3591,12 +3801,14 @@ mod set_rotation_tests {
             value: 1,
             age: 0,
             on_ground: false,
+            support: Default::default(),
             count: 1,
             ticks: 0,
             health: 5,
             air: 300,
             rotation: [0.0, 0.0],
             following: None,
+            first_tick: false,
             fire_ticks: 0,
             size_answer: None,
         };

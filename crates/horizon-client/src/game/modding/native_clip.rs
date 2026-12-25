@@ -1,6 +1,9 @@
 //! Typed level ray clipping (`LevelRef::clip_typed`) with entity-aware collision contexts.
 use super::{Game, commands::Target, perspective};
-use horizon_client::collisions::{PowderSnowSubject, SceneCollisions};
+use horizon_client::{
+    collisions::{PowderSnowSubject, SceneCollisions},
+    motion::{FluidClip, FluidRayProvider, clip_world_with_fluids},
+};
 use horizon_core::{
     geometry::{Direction, TraversalError, Vec3, VoxelShape},
     position::BlockPos,
@@ -11,8 +14,9 @@ use horizon_world::{
         EntityContextKind,
     },
     entity_obstruction::EntityIdentity,
+    fluid::FluidState,
     registry::BlockStateId,
-    world_ray::{RayBlockMode, RayError, RayFluidMode, RayResult, RayWorld, clip_world},
+    world_ray::{RayBlockMode, RayError, RayFluidMode, RayResult, RayWorld},
 };
 use mod_api::{
     BlockFace, ClipBlock, ClipError, ClipFluid, ClipHit, ClipOutcome,
@@ -23,6 +27,32 @@ use mod_api::{
 enum ClipRayError {
     Unloaded([i32; 3]),
     Shape,
+}
+
+struct LevelFluidClip<'a>(FluidClip<'a>);
+
+impl FluidRayProvider for LevelFluidClip<'_> {
+    type Error = ClipRayError;
+
+    fn fluid_state(&mut self, block: BlockStateId) -> Result<FluidState, ClipRayError> {
+        self.0.fluid_state(block).map_err(|_| ClipRayError::Shape)
+    }
+
+    fn fluid_is_water(&mut self, state: FluidState) -> Result<bool, ClipRayError> {
+        self.0
+            .fluid_is_water(state)
+            .map_err(|_| ClipRayError::Shape)
+    }
+
+    fn fluid_shape(
+        &mut self,
+        state: FluidState,
+        pos: BlockPos,
+    ) -> Result<VoxelShape, ClipRayError> {
+        self.0
+            .fluid_shape(state, pos)
+            .map_err(|_| ClipRayError::Shape)
+    }
 }
 
 struct LevelClipRays<'a, 'r> {
@@ -68,6 +98,14 @@ impl RayWorld for LevelClipRays<'_, '_> {
         mode: RayBlockMode,
     ) -> Result<VoxelShape, ClipRayError> {
         if mode == RayBlockMode::Outline {
+            // What its block entity published for a `shapes_from_block_entity` block.
+            if self.scene.binding.has_block_entity_shapes(state)
+                && let Some(horizon_client::containers::BlockEntity::Mod(entity)) =
+                    self.scene.world.block_entities.get(&(p.x, p.y, p.z))
+                && let Some(published) = entity.shapes()
+            {
+                return Ok(published.outline_shape().clone());
+            }
             let facts = self.facts.get(state);
             let offset =
                 perspective::outline_offset(self.tables, state, p.x, p.z, facts.outline_offset);
@@ -116,6 +154,26 @@ impl RayWorld for LevelClipRays<'_, '_> {
             let shape = perspective::ray_shape_from_boxes(&facts.outline)
                 .map_err(|_| ClipRayError::Shape)?;
             return Ok(shape.moved(Vec3::new(offset[0], offset[1], offset[2])));
+        }
+        if mode == RayBlockMode::Visual {
+            match horizon_client::mobs::visual_shape(self.facts, state) {
+                horizon_client::mobs::VisualShape::Empty => return Ok(VoxelShape::empty()),
+                horizon_client::mobs::VisualShape::Block => return Ok(VoxelShape::block()),
+                horizon_client::mobs::VisualShape::Outline(boxes) => {
+                    let facts = self.facts.get(state);
+                    let shape = perspective::ray_shape_from_boxes(boxes)
+                        .map_err(|_| ClipRayError::Shape)?;
+                    let offset = perspective::outline_offset(
+                        self.tables,
+                        state,
+                        p.x,
+                        p.z,
+                        facts.outline_offset,
+                    );
+                    return Ok(shape.moved(Vec3::new(offset[0], offset[1], offset[2])));
+                }
+                horizon_client::mobs::VisualShape::Collision => {}
+            }
         }
         let binding = self.scene.binding;
         binding
@@ -189,7 +247,7 @@ fn clip_outcome(
 }
 
 impl Game<'_> {
-    /// Clip a ray against collider or outline shapes, without fluids, in the world
+    /// Clip a ray against collider, outline or visual shapes and optional fluids, in the world
     /// `native_level_view_world` reads, under `context`.
     pub(super) fn level_clip_typed(
         &self,
@@ -251,21 +309,39 @@ impl Game<'_> {
         let mode = match blocks {
             ClipBlock::Collider => RayBlockMode::Collider,
             ClipBlock::Outline => RayBlockMode::Outline,
+            ClipBlock::Visual => RayBlockMode::Visual,
             _ => return Err(ClipError::EvaluationFailed),
         };
         let fluid = match fluids {
             ClipFluid::None => RayFluidMode::None,
+            ClipFluid::SourceOnly => RayFluidMode::SourceOnly,
+            ClipFluid::Any => RayFluidMode::Any,
+            ClipFluid::Water => RayFluidMode::Water,
             _ => return Err(ClipError::EvaluationFailed),
         };
         // No distance cap: horizontal travel ends at the first missing column
         // and clip_height skips vertical runs of guaranteed air.
-        clip_outcome(clip_world(
+        clip_outcome(clip_world_with_fluids(
             &mut rays,
             Vec3::new(from[0], from[1], from[2]),
             Vec3::new(to[0], to[1], to[2]),
             mode,
             fluid,
             usize::MAX,
+            || {
+                let fluid_resources = &self.res.motion().fluids;
+                LevelFluidClip(FluidClip {
+                    world,
+                    fluids: fluid_resources.states(),
+                    water_tag: if fluid == RayFluidMode::Water {
+                        self.native_tag_items()
+                            .and_then(|items| items.fluid_tags.get("minecraft:water"))
+                    } else {
+                        None
+                    },
+                    shapes: &fluid_resources.shapes,
+                })
+            },
         ))
     }
 
@@ -282,12 +358,18 @@ impl Game<'_> {
         let Some(target) = self.native_entity_read_target(entity) else {
             return Ok(empty);
         };
+        let loop_context = self.loop_context.as_ref();
+        let hook = crate::motion::powder_snow_walkable;
+        let network_id = entity.id();
         if let Target::Mob(id) = target {
             let Some(mob) = self.mobs.iter().find(|m| m.id == id && !m.removed) else {
                 return Ok(empty);
             };
             let (context, subject) = mob.clip_context();
-            return Ok((context, Some(subject)));
+            return Ok((
+                context,
+                Some(subject.with_walkable(loop_context, network_id, hook)),
+            ));
         }
         let Some([_, y, _]) = self.entity_position(entity) else {
             return Ok(empty);
@@ -300,7 +382,10 @@ impl Game<'_> {
                     item: &s.item,
                     count: i32::try_from(s.count).unwrap_or(i32::MAX),
                 });
-                let subject = self.player.as_ref().map(|p| p.powder_snow_subject());
+                let subject = self.player.as_ref().map(|p| {
+                    p.powder_snow_subject()
+                        .with_walkable(loop_context, network_id, hook)
+                });
                 (EntityContextKind::Player, Some(main_hand), subject)
             }
             Target::Guest(conn) => {
@@ -311,9 +396,10 @@ impl Game<'_> {
                         item: &s.item,
                         count: i32::try_from(s.count).unwrap_or(i32::MAX),
                     });
-                let subject = guest
-                    .and_then(|g| g.motion.as_deref())
-                    .map(|p| p.powder_snow_subject());
+                let subject = guest.and_then(|g| g.motion.as_deref()).map(|p| {
+                    p.powder_snow_subject()
+                        .with_walkable(loop_context, network_id, hook)
+                });
                 (EntityContextKind::Player, Some(main_hand), subject)
             }
             Target::Stand(id) => {
@@ -324,15 +410,7 @@ impl Game<'_> {
                             item: &s.item,
                             count: i32::try_from(s.count).unwrap_or(i32::MAX),
                         });
-                    let leather_boots = stand.equipment[horizon_items::equipment::FEET]
-                        .as_ref()
-                        .is_some_and(|s| s.count > 0 && &*s.item == "minecraft:leather_boots");
-                    let subject = PowderSnowSubject {
-                        fall_distance: stand.enchantment_fall_distance,
-                        leather_boots,
-                        position_class: !leather_boots,
-                        ..Default::default()
-                    };
+                    let subject = stand.powder_snow_subject(loop_context);
                     (EntityContextKind::Living, Some(main_hand), Some(subject))
                 } else {
                     (EntityContextKind::Living, Some(CollisionItem::EMPTY), None)
@@ -340,16 +418,23 @@ impl Game<'_> {
             }
             Target::Dragon(_) => (EntityContextKind::Living, Some(CollisionItem::EMPTY), None),
             Target::Item(id) => {
-                let subject = self
-                    .dropped
-                    .iter()
-                    .find(|i| i.id == id)
-                    .map(|i| PowderSnowSubject {
+                let subject = self.dropped.iter().find(|i| i.id == id).map(|i| {
+                    PowderSnowSubject {
                         fall_distance: i.fall_distance,
                         ..Default::default()
-                    });
+                    }
+                    .with_walkable(loop_context, network_id, hook)
+                });
                 (EntityContextKind::Item, None, subject)
             }
+            Target::Tnt(id) => (
+                EntityContextKind::Other,
+                None,
+                self.tnts
+                    .iter()
+                    .find(|t| t.id == id)
+                    .map(|t| t.powder_snow_subject(loop_context)),
+            ),
             Target::Falling(_) => (
                 EntityContextKind::Other,
                 None,
@@ -442,26 +527,33 @@ pub(super) fn assert_entity_collision_context_clips(game: &mut Game<'_>, level: 
     game.world.set(8, 64, 0, powder_snow).unwrap();
     game.world.set(10, 64, 0, light).unwrap();
 
+    super::native_entity_refs::tests::bind_local_player(game, 1, 1);
     let player_ref = game.entity(1).unwrap();
     let player = game.player.as_mut().unwrap();
     player.position = Vec3::new(6.5, 65.0, 0.5);
     player.shift_key_down = false;
     player.leather_boots = false;
 
-    // Scaffolding: empty context misses; standing player above hits top; sneaking player misses.
+    // Scaffolding: the empty context is above every block (`CollisionContext.empty().isAbove`
+    // answers its default, true) and hits the top, as a standing player above does; a sneaking
+    // player misses.
     let scaff_from = [6.5, 65.5, 0.5];
     let scaff_to = [6.5, 63.5, 0.5];
-    assert_eq!(
-        level.clip_typed(
+    let ClipOutcome::Hit(scaff_hit) = level
+        .clip_typed(
             game,
             scaff_from,
             scaff_to,
             ClipBlock::Collider,
             ClipFluid::None,
             ApiCollisionContext::Empty,
-        ),
-        Ok(ClipOutcome::Miss)
-    );
+        )
+        .unwrap()
+    else {
+        panic!("expected scaffolding collider hit for the empty context");
+    };
+    assert_eq!(scaff_hit.block, [6, 64, 0]);
+    assert_eq!(scaff_hit.face, BlockFace::Up);
     let ClipOutcome::Hit(scaff_hit) = level
         .clip_typed(
             game,
@@ -575,4 +667,65 @@ pub(super) fn assert_entity_collision_context_clips(game: &mut Game<'_>, level: 
     };
     assert_eq!(light_hit.block, [10, 64, 0]);
     assert_eq!(light_hit.face, BlockFace::Up);
+
+    // Entity pick uses CollisionContext::Entity(entity): holding minecraft:light hits the placed light block.
+    game.player.as_mut().unwrap().position = Vec3::new(10.5, 65.0, 0.5);
+    game.pitch = 90.0;
+    let pick_light = game
+        .entity_pick_with_fluids(player_ref, 4.0, false)
+        .expect("pick holding light");
+    assert!(!pick_light.miss);
+    assert_eq!(pick_light.block, [10, 64, 0]);
+    assert_eq!(pick_light.face, BlockFace::Up);
+    game.inventory[game.selected] = None;
+    let pick_empty_hand = game
+        .entity_pick_with_fluids(player_ref, 4.0, false)
+        .expect("pick empty hand");
+    assert!(pick_empty_hand.miss);
+
+    // Fluid clipping works through level_clip_typed, level_clip, and mob_pick.
+    let water = game
+        .pack
+        .assets
+        .registry
+        .default_state("minecraft:water")
+        .unwrap();
+    game.world.set(12, 64, 0, water).unwrap();
+    let water_from = [12.5, 65.5, 0.5];
+    let water_to = [12.5, 63.5, 0.5];
+    let ClipOutcome::Hit(water_hit) = level
+        .clip_typed(
+            game,
+            water_from,
+            water_to,
+            ClipBlock::Outline,
+            ClipFluid::Any,
+            ApiCollisionContext::Empty,
+        )
+        .unwrap()
+    else {
+        panic!("expected water hit from level_clip_typed");
+    };
+    assert_eq!(water_hit.block, [12, 64, 0]);
+    assert_eq!(water_hit.face, BlockFace::Up);
+
+    let zombie_kind = game
+        .res
+        .mob_types()
+        .get("minecraft:zombie")
+        .unwrap()
+        .clone();
+    let mob = horizon_client::mobs::Mob::new(99, zombie_kind, Vec3::new(12.5, 65.0, 0.5), 0.0);
+    let mob_hit = horizon_client::mobs::part_goals::GoalHost::mob_pick(
+        game,
+        &mob,
+        level,
+        water_from,
+        water_to,
+        ClipFluid::Any,
+    )
+    .expect("mob_pick with fluids");
+    assert!(!mob_hit.miss);
+    assert_eq!(mob_hit.block, [12, 64, 0]);
+    assert_eq!(mob_hit.face, BlockFace::Up);
 }

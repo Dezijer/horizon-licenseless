@@ -147,7 +147,7 @@ pub fn install(checkout: &Path, program: &Path, trusted: bool) -> Result<String,
     }
     if !missing.is_empty() {
         let mut message = trf(
-            "Missing developer packaging inputs: {files}. Build the game and companions with cargo build -p horizon-game -p horizon-prepare -p horizon-server and cargo build -p horizon-client-lib --bin horizon-ctl. Run horizon-prepare compile-exporters --root CHECKOUT, then copy its server, client and manifest.json into CHECKOUT/exporters/.",
+            "Missing developer packaging inputs: {files}. Build the game and companions with cargo build -p horizon-game -p horizon-prepare -p horizon-server and cargo build -p horizon-ctl --bin horizon-ctl. Run horizon-prepare compile-exporters --root CHECKOUT, then copy its server, client and manifest.json into CHECKOUT/exporters/.",
             &[("files", &missing.join(", "))],
         );
         if wasm_std_missing {
@@ -324,23 +324,8 @@ mod tests {
         fs::write(checkout.join("exporters/manifest.json"), "{}").unwrap();
         let bin = folder.path().join("bin");
         fs::create_dir(&bin).unwrap();
-        let magic: &[u8] = if cfg!(windows) {
-            b"MZ"
-        } else if cfg!(target_os = "macos") {
-            &[0xcf, 0xfa, 0xed, 0xfe]
-        } else {
-            b"ELF"
-        };
         let program = bin.join(backend::CLIENT);
-        fs::write(
-            &program,
-            [
-                magic,
-                &horizon_platform::mod_package::game_identity::MARK[..],
-            ]
-            .concat(),
-        )
-        .unwrap();
+        fs::write(&program, crate::test_support::game_program::program(b"")).unwrap();
         for name in companions {
             fs::write(
                 bin.join(format!("{name}{}", std::env::consts::EXE_SUFFIX)),
@@ -351,7 +336,7 @@ mod tests {
         (folder, checkout, program)
     }
     const COMPANIONS: [&str; 3] = ["horizon-ctl", "horizon-prepare", "horizon-server"];
-    const REMEDY: &str = "Build the game and companions with cargo build -p horizon-game -p horizon-prepare -p horizon-server and cargo build -p horizon-client-lib --bin horizon-ctl. Run horizon-prepare compile-exporters --root CHECKOUT, then copy its server, client and manifest.json into CHECKOUT/exporters/.";
+    const REMEDY: &str = "Build the game and companions with cargo build -p horizon-game -p horizon-prepare -p horizon-server and cargo build -p horizon-ctl --bin horizon-ctl. Run horizon-prepare compile-exporters --root CHECKOUT, then copy its server, client and manifest.json into CHECKOUT/exporters/.";
     #[test]
     fn a_missing_wasm_standard_library_is_named_with_its_generation_command_before_packaging() {
         let (_folder, checkout, program) = packaging_inputs(&COMPANIONS);

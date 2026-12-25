@@ -8,7 +8,10 @@ impl Items {
         let enchantments = Arc::new(crate::enchant::Enchantments::load_with(
             root, overlay, defaults,
         )?);
-        let entity_type_tags = load_tags(root, "entity_type", overlay)?;
+        let entity_type_tag_order = load_tag_lists(root, "entity_type", overlay)?;
+        let entity_type_tags = tag_sets(&entity_type_tag_order);
+        let block_entity_type_tag_order = load_tag_lists(root, "block_entity_type", overlay)?;
+        let block_entity_type_tags = tag_sets(&block_entity_type_tag_order);
         let mut items = Self {
             items: Default::default(),
             block_items: Default::default(),
@@ -18,22 +21,31 @@ impl Items {
             mob_visibility: HashMap::new(),
             order: Vec::new(),
             registry_order: Vec::new(),
-            block_tags: load_tags(root, "block", overlay)?,
-            item_tags: load_tags(root, "item", overlay)?,
-            fluid_tags: load_tags(root, "fluid", overlay)?,
-            item_tag_order: load_tag_lists(root, "item", overlay)?,
-            block_tag_order: load_tag_lists(root, "block", overlay)?,
-            fluid_tag_order: load_tag_lists(root, "fluid", overlay)?,
+            block_tags: Default::default(),
+            item_tags: Default::default(),
+            fluid_tags: Default::default(),
+            item_tag_order: Default::default(),
+            block_tag_order: Default::default(),
+            fluid_tag_order: Default::default(),
             biome_tag_order: load_tag_lists(root, "worldgen/biome", overlay)?,
             structure_tag_order: load_tag_lists(root, "worldgen/structure", overlay)?,
+            shared_loot: Default::default(),
+            potion_tag_order: load_tag_lists(root, "potion", overlay)?,
             entity_type_tags: Arc::new(entity_type_tags),
+            entity_type_tag_order,
+            entity_type_tags_available: true,
+            block_entity_type_tags: Arc::new(block_entity_type_tags),
+            block_entity_type_tag_order,
+            block_entity_type_tags_available: true,
             loot: Default::default(),
+            global_loot_modifiers: Default::default(),
             predicates: Default::default(),
             songs: HashMap::new(),
             instruments: HashMap::new(),
             instrument_tag_order: load_tag_lists(root, "instrument", overlay)?,
             enchantments,
         };
+        items.load_registry_tags(root, overlay)?;
         load_component_damage_registry(root, overlay, &mut items)?;
         Ok(items)
     }
@@ -110,10 +122,14 @@ pub(super) fn load_component_damage_registry(
 }
 
 /// Preserve the exact loaded prototype, including native default-component changes.
+/// Equal prototypes are one allocation: the server's, the window's and world generation's item
+/// tables each build them, and each copy holds several MiB.
 pub(super) fn component_defaults(
     defaults: &ItemDefaults,
 ) -> Result<Arc<HashMap<String, horizon_core::nbt::Compound>>> {
-    defaults
+    static SHARED: std::sync::Mutex<std::sync::Weak<HashMap<String, horizon_core::nbt::Compound>>> =
+        std::sync::Mutex::new(std::sync::Weak::new());
+    let built: HashMap<_, _> = defaults
         .entries()
         .iter()
         .map(|(id, value)| {
@@ -125,8 +141,16 @@ pub(super) fn component_defaults(
                 horizon_core::json_nbt::json_to_compound(object)?,
             ))
         })
-        .collect::<Result<_>>()
-        .map(Arc::new)
+        .collect::<Result<_>>()?;
+    let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(kept) = shared.upgrade()
+        && *kept == built
+    {
+        return Ok(kept);
+    }
+    let built = Arc::new(built);
+    *shared = Arc::downgrade(&built);
+    Ok(built)
 }
 
 /// Catalogs also need Block.getItem for block-tag ingredients, without full block facts.
@@ -143,17 +167,19 @@ pub(super) fn block_items(root: &Path) -> Result<HashMap<String, String>> {
     struct State {
         item: Option<String>,
     }
-    let open = |name: &str| match fs::File::open(root.join(name)) {
-        Ok(file) => Ok(Some(file)),
+    // Whole files, parsed from memory: `from_reader` reads the 65 MB a byte at a
+    // time, which made this the longest step of the join's recipe sync.
+    let read = |name: &str| match fs::read(root.join(name)) {
+        Ok(bytes) => Ok(Some(bytes)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     };
-    let (Some(registry), Some(gameplay)) = (open("facts.json")?, open("gameplay-facts.json")?)
+    let (Some(registry), Some(gameplay)) = (read("facts.json")?, read("gameplay-facts.json")?)
     else {
         return Ok(HashMap::new());
     };
-    let registry: Registry = serde_json::from_reader(std::io::BufReader::new(registry))?;
-    let gameplay: Gameplay = serde_json::from_reader(std::io::BufReader::new(gameplay))?;
+    let registry: Registry = serde_json::from_slice(&registry)?;
+    let gameplay: Gameplay = serde_json::from_slice(&gameplay)?;
     registry
         .defaults
         .into_iter()

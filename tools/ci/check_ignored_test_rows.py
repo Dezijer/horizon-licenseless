@@ -50,8 +50,10 @@ def daily_problems(rows, targets, matrix):
         elif ignored_tests.shard_runs(row.package, row.reference):
             if not any(ignored_tests.parse_shard(shard)[0] == row.package for shard in matrix):
                 problems.append(f"{where}: no leg runs {row.package}'s shard")
-        elif (leg := ignored_shards.daily_rows_leg(row.package)) not in matrix or \
+        elif not any(leg in matrix for leg in ignored_shards.daily_rows_leg_names(
+                ignored_shards.workspace_members()[row.package][1])) or \
                 row.test not in groups.get((row.package, row.reference), ()):
+            leg = ignored_shards.daily_rows_leg(row.package)
             problems.append(f"{where}: no leg runs it (the {leg} leg is missing)")
     return problems
 
@@ -151,14 +153,18 @@ def ignored_functions(root=ROOT):
     function in the tracked sources of every workspace."""
     owners = source_packages()
     folders = sorted(owners, key=len, reverse=True)  # longest first: the first match is the deepest folder
-    listing = subprocess.run(["git", "ls-files", "-z", "--", "*.rs"], cwd=root, capture_output=True, text=True,
-                             check=True)
+    # An ignored test must contain these literal bytes, even with whitespace or comments in its attribute.
+    listing = subprocess.run(["git", "grep", "--text", "-lz", "-F", "-e", "ignore", "--", "*.rs"],
+                             cwd=root, capture_output=True, text=True, encoding="utf-8")
+    if listing.returncode == 1:
+        return []
+    listing.check_returncode()
     found = []
     for path in filter(None, listing.stdout.split("\0")):
         folder = next((member for member in folders if path.startswith(member + "/")), None)
         if folder is None:
             continue
-        source = (root / path).read_text(errors="replace")
+        source = (root / path).read_text(encoding="utf-8", errors="replace")
         if "ignore" not in source:
             continue
         found.extend(ignored_in_file(path, source, owners[folder], target_kind(folder, path)))
@@ -207,11 +213,12 @@ def source_problems(rows, functions):
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
     rows = ignored_tests.listed_entries()
     print(f"{len(rows)} rows in {len({row.file for row in rows})} files of {ignored_tests.POLICY_PATH}/")
     daily = [row for row in rows if row.mark == "daily"]
     problems = daily_problems(daily, ignored_shards.workspace_targets(),
-                              [*ignored_shards.expand(ignored_shards.SHARDS), *ignored_shards.DAILY_ROWS_LEGS.values()])
+                              [*ignored_shards.expand(ignored_shards.SHARDS), *(leg for workspace in ignored_shards.WORKSPACES for leg in ignored_shards.daily_rows_leg_names(workspace))])
     ignored = ignored_functions()
     functions = [(path, line, name, packages) for path, line, name, packages, _, daily in ignored if daily]
     problems += source_problems(daily, functions)

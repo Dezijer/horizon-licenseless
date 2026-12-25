@@ -1,6 +1,6 @@
 //! A server player's inventory by vanilla's slot numbers (`Inventory.getItem`/`setItem`), for
 //! mods that copy or edit it whole: player data sync, `/invsee`.
-use super::{Game, commands::items::Slot, native_server::PlayerRead};
+use super::{Game, api_values::TryIntoApi, commands::items::Slot, native_server::PlayerRead};
 use horizon_client::items::ItemStack;
 use horizon_items::equipment::{BODY, Equipment, SADDLE};
 use mod_api::{PlayerDataRefusal, PlayerRef};
@@ -44,8 +44,48 @@ fn numbered(
         .collect()
 }
 
+/// The entries of `entries` whose stack converts for mods. The host converts a returned list
+/// whole, so one stack that doesn't (an item id the registry no longer knows, as a removed mod
+/// leaves in a save) would turn the whole answer into `None`: such a stack is left out instead,
+/// and the rest is still read. Each item id left out is logged once a run, as a mod may read
+/// inventories every tick.
+pub(in crate::game) fn convertible_stacks<T>(
+    entries: impl IntoIterator<Item = T>,
+    stack: impl Fn(&T) -> &ItemStack,
+) -> Vec<T> {
+    entries
+        .into_iter()
+        .filter(|entry| {
+            let stack = stack(entry);
+            match stack.try_into_api() {
+                Ok(_) => true,
+                Err(error) => {
+                    static LOGGED: std::sync::Mutex<Vec<std::sync::Arc<str>>> =
+                        std::sync::Mutex::new(Vec::new());
+                    let mut logged = LOGGED.lock().unwrap_or_else(|e| e.into_inner());
+                    if !logged.contains(&stack.item) {
+                        log::warn!(
+                            "{} left out of mods' inventory reads: {error:?}",
+                            stack.item
+                        );
+                        logged.push(stack.item.clone());
+                    }
+                    false
+                }
+            }
+        })
+        .collect()
+}
+
+/// Whether writing `new` over `held` would destroy a stack [`convertible_stacks`] keeps from mods.
+/// Emptying the slot is a mod's way to say it means to.
+pub(super) fn hides_a_stack(held: Option<&ItemStack>, new: Option<&ItemStack>) -> bool {
+    new.is_some() && held.is_some_and(|held| held.count > 0 && held.try_into_api().is_err())
+}
+
 impl Game<'_> {
-    /// `Inventory.getItem` for every slot that holds something.
+    /// `Inventory.getItem` for every slot that holds a stack mods can be handed
+    /// ([`convertible_stacks`]).
     pub(super) fn player_inventory_slots(
         &self,
         player: PlayerRef,
@@ -53,12 +93,13 @@ impl Game<'_> {
         if self.remote.is_some() {
             return None;
         }
-        Some(match self.player_handle_read(player)? {
+        let slots = match self.player_handle_read(player)? {
             PlayerRead::Acting { .. } => {
                 numbered(&self.inventory, &self.armor, &self.offhand, &self.equipment)
             }
             PlayerRead::Guest(g) => numbered(&g.inventory, &g.armor, &g.offhand, &g.equipment),
-        })
+        };
+        Some(convertible_stacks(slots, |(_, stack)| stack))
     }
 
     /// Why a write to this player's inventory, ender chest, hands or saved data is refused
@@ -136,9 +177,14 @@ impl Game<'_> {
             slot,
             last: SLOTS - 1,
         })?;
-        let mut set = false;
+        let stack = stack.filter(|s| s.count > 0);
+        let (mut set, mut hidden) = (false, false);
         let ran = self.native_as_player_handle(player, |game| {
-            set = game.slot_set(&target, stack.filter(|s| s.count > 0));
+            hidden = hides_a_stack(game.slot_get(&target).as_ref(), stack.as_ref());
+            if hidden {
+                return;
+            }
+            set = game.slot_set(&target, stack);
             if set {
                 game.after_commit(super::transactions::After::ProvenanceModWrite(
                     player.uuid(),
@@ -148,7 +194,9 @@ impl Game<'_> {
                 game.after_commit(super::transactions::After::InventoryTrigger(player.uuid()));
             }
         });
-        if ran && set {
+        if hidden {
+            Err(PlayerDataRefusal::Unreadable)
+        } else if ran && set {
             Ok(())
         } else {
             Err(PlayerDataRefusal::Stale)
@@ -169,12 +217,16 @@ impl Game<'_> {
             last: SLOTS - 1,
         })?;
         let stack = Some(stack).filter(|s| s.count > 0);
-        let mut set = false;
+        let (mut set, mut hidden) = (false, false);
         let ran = self.native_as_player_handle(player, |game| {
-            let in_place = stack.as_ref().is_some_and(|new| {
-                game.slot_get(&target)
-                    .is_some_and(|old| old.count > 0 && old.item == new.item)
-            });
+            let held = game.slot_get(&target);
+            hidden = hides_a_stack(held.as_ref(), stack.as_ref());
+            if hidden {
+                return;
+            }
+            let in_place = stack
+                .as_ref()
+                .is_some_and(|new| held.is_some_and(|old| old.count > 0 && old.item == new.item));
             set = if in_place {
                 game.slot_set_in_place(&target, stack)
             } else {
@@ -189,7 +241,9 @@ impl Game<'_> {
                 game.after_commit(super::transactions::After::InventoryTrigger(player.uuid()));
             }
         });
-        if ran && set {
+        if hidden {
+            Err(PlayerDataRefusal::Unreadable)
+        } else if ran && set {
             Ok(())
         } else {
             Err(PlayerDataRefusal::Stale)
@@ -255,6 +309,8 @@ impl Game<'_> {
             if game.spectator() {
                 return;
             }
+            // Journaled first, as the sibling writes are: an aborted transaction puts the hands back.
+            game.journaled_actor();
             let selected = game.selected;
             let (old_main, old_off) = (game.inventory[selected].clone(), game.offhand.clone());
             std::mem::swap(&mut game.offhand, &mut game.inventory[selected]);
@@ -288,7 +344,11 @@ mod swap_hands_call_tests {
     use horizon_client::items::ItemStack;
 
     /// Sets guest 13's selected slot and off hand, as a parked guest keeps them.
-    fn set_hands(game: &mut super::super::Game<'_>, main: Option<ItemStack>, off: Option<ItemStack>) {
+    fn set_hands(
+        game: &mut super::super::Game<'_>,
+        main: Option<ItemStack>,
+        off: Option<ItemStack>,
+    ) {
         let host = game.lan.as_mut().unwrap();
         let index = host.hub.guests.iter().position(|g| g.conn == 13).unwrap();
         host.hub.guests.update(index, |g| {
@@ -302,7 +362,9 @@ mod swap_hands_call_tests {
     fn hands(game: &super::super::Game<'_>) -> (Option<String>, Option<String>) {
         let guest = game.lan.as_ref().unwrap().hub.guest(13).unwrap();
         (
-            guest.inventory[guest.selected].as_ref().map(|s| s.item.to_string()),
+            guest.inventory[guest.selected]
+                .as_ref()
+                .map(|s| s.item.to_string()),
             guest.offhand.as_ref().map(|s| s.item.to_string()),
         )
     }
@@ -322,14 +384,24 @@ mod swap_hands_call_tests {
             assert!(player.swap_hands(game));
             assert_eq!(
                 hands(game),
-                (Some("minecraft:torch".into()), Some("minecraft:diamond_sword".into()))
+                (
+                    Some("minecraft:torch".into()),
+                    Some("minecraft:diamond_sword".into())
+                )
             );
             assert!(player.swap_hands(game));
             assert_eq!(
                 hands(game),
-                (Some("minecraft:diamond_sword".into()), Some("minecraft:torch".into()))
+                (
+                    Some("minecraft:diamond_sword".into()),
+                    Some("minecraft:torch".into())
+                )
             );
-            set_hands(game, Some(ItemStack::new("minecraft:diamond_sword", 1)), None);
+            set_hands(
+                game,
+                Some(ItemStack::new("minecraft:diamond_sword", 1)),
+                None,
+            );
             assert!(player.swap_hands(game));
             assert_eq!(hands(game), (None, Some("minecraft:diamond_sword".into())));
         });
@@ -371,7 +443,10 @@ mod drop_selected_tests {
             assert!(player.drop_selected(game, true));
             assert!(held(game).is_none());
             assert_eq!(game.dropped.len(), before + 2);
-            assert!(!player.drop_selected(game, true), "an empty hand throws nothing");
+            assert!(
+                !player.drop_selected(game, true),
+                "an empty hand throws nothing"
+            );
             assert_eq!(game.dropped.len(), before + 2);
         });
     }

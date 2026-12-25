@@ -22,14 +22,15 @@ pub struct Cooked {
 pub trait FurnaceCooking {
     /// `AbstractFurnaceBlockEntity.setItem` on the input slot: anything but
     /// the same item with the same components restarts cooking, with the
-    /// total time of the new input's recipe (200 ticks without one).
+    /// total time of the new input's recipe (200 ticks without one). Returns
+    /// whether the furnace calls `setChanged`.
     fn set_input(
         &mut self,
         context: &LoopContext,
         recipes: &Recipes,
         items: &Items,
         stack: Option<ItemStack>,
-    );
+    ) -> bool;
     /// `getRecipesToAwardAndPopExperience`'s walk of `recipesUsed`: each recipe this data
     /// pack has (`RecipeAccess.byKey`; one a save names but the pack lacks pays nothing and
     /// is not awarded), with its id, its count and its `experience`.
@@ -96,13 +97,14 @@ pub fn limit_size(items: &Items, stack: &mut ItemStack) {
 }
 
 impl FurnaceCooking for Furnace {
+    /// `AbstractFurnaceBlockEntity.setItem` for slot zero.
     fn set_input(
         &mut self,
         context: &LoopContext,
         recipes: &Recipes,
         items: &Items,
         mut stack: Option<ItemStack>,
-    ) {
+    ) -> bool {
         let same = match (&self.items[0], &stack) {
             (Some(old), Some(new)) => old.same_item_same_components(new),
             _ => false,
@@ -118,6 +120,7 @@ impl FurnaceCooking for Furnace {
                 .map_or(200, |recipe| total_time(recipe.time, self.speed));
             self.cooking_timer = 0;
         }
+        !same
     }
     fn recipe_experience(&self, recipes: &Recipes) -> Vec<(String, u32, f32)> {
         self.recipes_used
@@ -927,20 +930,38 @@ mod crafting_remainder_tests {
                 damage: 2,
                 ..ItemStack::new("test:cell", 1)
             });
-            let first = recipes.remainders("missing", &grid, size, &worn);
+            let first = recipes.remainders(
+                crate::test_resources::server_loop_context(),
+                "missing",
+                &grid,
+                size,
+                &worn,
+            );
             assert_eq!(
                 first[cell].as_ref().map(|s| (s.damage, s.count)),
                 Some((3, 1))
             );
             assert_eq!(first.iter().flatten().count(), 1);
-            let second = recipes.remainders("missing", &first, size, &worn);
+            let second = recipes.remainders(
+                crate::test_resources::server_loop_context(),
+                "missing",
+                &first,
+                size,
+                &worn,
+            );
             assert_eq!(
                 second[cell].as_ref().map(|s| (s.damage, s.count)),
                 Some((4, 1))
             );
             assert!(
                 recipes
-                    .remainders("missing", &second, size, &worn)
+                    .remainders(
+                        crate::test_resources::server_loop_context(),
+                        "missing",
+                        &second,
+                        size,
+                        &worn,
+                    )
                     .iter()
                     .all(Option::is_none)
             );
@@ -954,7 +975,13 @@ mod crafting_remainder_tests {
             ..ItemStack::new("test:cell", 1)
         };
         let grid = [Some(stack.clone()), None, None, None];
-        let crafted = recipes.remainders("missing", &grid, 2, &worn);
+        let crafted = recipes.remainders(
+            crate::test_resources::server_loop_context(),
+            "missing",
+            &grid,
+            2,
+            &worn,
+        );
         let mut furnace = crate::containers::Furnace {
             kind: crate::containers::FurnaceKind::Furnace,
             items: [Some(ItemStack::new("test:ore", 1)), Some(stack), None],

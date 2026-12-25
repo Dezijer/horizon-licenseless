@@ -396,10 +396,11 @@ impl Game<'_> {
         );
         self.level_set(head, self.world.air)
     }
-    /// `BedRule.destroyOnUse` of the dimension's `bed_rule` and
-    /// `straw_bed_rule`: true in the Nether and the End.
-    pub(super) fn beds_destroy_on_use(&self) -> bool {
-        self.dimension_type().bed_rule.destroy_on_use
+    /// `BedRule.destroyOnUse` of the bed at `pos`'s rule (`bed_rule` or
+    /// `straw_bed_rule`): true in the Nether and the End.
+    pub(super) fn beds_destroy_on_use(&self, pos: [i32; 3]) -> bool {
+        let state = self.world.block(pos[0], pos[1], pos[2]);
+        self.bed_rule_for(state).destroy_on_use
     }
     /// `AbstractBedBlock.useWithoutItem` where the bed rule destroys on use
     /// (the bed's head at `head`): `BedBlock.destroyOnUse` removes both
@@ -412,7 +413,19 @@ impl Game<'_> {
             f64::from(head[1]) + 0.5,
             f64::from(head[2]) + 0.5,
         ];
-        if &*name == "minecraft:straw_bed" {
+        // `AbstractBedBlock.useWithoutItem`: the bed rule's error message
+        // is shown as an overlay before the bed is destroyed (a data pack's
+        // destroy-on-use rule is silent only when it names none, as in the
+        // Nether).
+        if let Some(message) = self.bed_rule_for(state).error_message.clone() {
+            self.send_overlay_message(horizon_client::text::Text::from(message));
+        }
+        if self
+            .res
+            .behaviours()
+            .data(state)
+            .is(horizon_world::level::classes::Class::StrawBed)
+        {
             return self.destroy_straw_bed(head);
         }
         // removeBlock(head), then the foot behind it if it is still this bed.
@@ -560,7 +573,10 @@ impl Game<'_> {
             .bed_stand_up(StandUpType::PLAYER, pos, forward, yaw)
     }
     pub(super) fn is_bed(&self, state: BlockStateId) -> bool {
-        self.res.facts().get(state).name.ends_with("_bed")
+        self.res
+            .behaviours()
+            .data(state)
+            .is(horizon_world::level::classes::Class::AbstractBed)
     }
     /// `LivingEntity.stopSleeping`: when the block at `head` is still a bed,
     /// stand at `AbstractBedBlock.findStandUpPosition` (else 0.1 above the
@@ -590,19 +606,19 @@ impl Game<'_> {
     /// `straw_bed_rule`): only the Overworld's beds set the spawn, straw
     /// beds never.
     pub(super) fn bed_sets_spawn(&self, state: BlockStateId) -> bool {
-        let straw = &*self.res.facts().get(state).name == "minecraft:straw_bed";
-        let facts = self.dimension_type();
-        let rule = if straw {
-            facts.straw_bed_rule
-        } else {
-            facts.bed_rule
-        };
-        rule.can_set_spawn.test(self.dark_outside())
+        self.bed_rule_for(state)
+            .can_set_spawn
+            .test(self.dark_outside())
     }
     /// `AbstractBedBlock.getSleptInBedStatType`: the statistic sleeping in this
     /// bed counts as, which a straw bed overrides.
     pub(super) fn slept_in_bed_stat(&self, state: BlockStateId) -> &'static str {
-        if &*self.res.facts().get(state).name == "minecraft:straw_bed" {
+        if self
+            .res
+            .behaviours()
+            .data(state)
+            .is(horizon_world::level::classes::Class::StrawBed)
+        {
             "sleep_in_straw_bed"
         } else {
             "sleep_in_bed"
@@ -1038,6 +1054,7 @@ mod pitch_preservation_controls {
             !game.anchor_works_at([10, 100, 10]),
             "the same place in the overworld: anchors explode there"
         );
+        let _levels = crate::game::world_loading::dimension_facts_test_lock();
         // A data pack that permits anchors in the Overworld publishes its
         // dimension type through the level table (`set_level_types`): sampling
         // the environment through `for_level` picks its

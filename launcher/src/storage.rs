@@ -1,7 +1,7 @@
 //! Disposable launcher storage. Player-owned files are never accepted as cleanup targets.
 use crate::cache_cleanup::{Access, Links, Plan};
 pub use crate::native_cache::Error;
-use crate::native_cache::{checked, linked, Cache};
+use crate::native_cache::{checked, linked, open_or_create, Cache};
 use cap_fs_ext::DirExt;
 use cap_std::fs::Dir;
 use std::collections::HashSet;
@@ -86,7 +86,7 @@ pub(crate) fn mark_used(path: &Path) -> Result<(), Error> {
         .create(true)
         .truncate(true)
         .follow(FollowSymlinks::No);
-    directory.open_with(stamp, &options)?;
+    open_or_create(&directory, stamp, &options)?;
     Ok(())
 }
 
@@ -276,6 +276,25 @@ pub(crate) fn survey(path: &Path, links: Links) -> Result<Allocated, Error> {
     let mut found = Vec::new();
     walk_into(path, &mut HashSet::new(), links, &mut found)?;
     Ok(found)
+}
+
+/// `survey` of what can be read: an item the walk refuses is left out and the rest still counts,
+/// each with its identity.
+pub(crate) fn survey_readable(path: &Path) -> Allocated {
+    if let Ok(found) = survey(path, Links::GameMade) {
+        return found;
+    }
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return Vec::new();
+    };
+    if linked(&meta) || !meta.is_dir() {
+        return Vec::new();
+    }
+    let mut found: Allocated = allocation(path, &meta).into_iter().collect();
+    for entry in fs::read_dir(path).into_iter().flatten().flatten() {
+        found.extend(survey_readable(&entry.path()));
+    }
+    found
 }
 
 /// The bytes of `items` not already in `seen`: each file once across calls sharing `seen`.
